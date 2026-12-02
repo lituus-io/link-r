@@ -17,6 +17,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = link_r::index::sparse::Bm25::from_bytes(data);
     // The link-graph edge decoder must also reject garbage without panic/OOM.
     let _ = link_r::index::graph::decode(data);
+    // The as-fetched URL table, against a small and a large document count.
+    let _ = link_r::index::fetch_url::decode(data, 4);
+    let _ = link_r::index::fetch_url::decode(data, usize::from(u16::MAX));
     // The cast helper must reject mis-sized/misaligned input rather than UB.
     let _ = graph_r::mmap::cast_f32(data);
 });

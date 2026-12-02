@@ -35,6 +35,10 @@ jobs:
           - fuzz_index_loader
           - fuzz_url_canonicalize
           - fuzz_index_from_bytes
+          # Checksum-valid images that describe an incoherent index, and
+          # arbitrary bytes through every content extractor.
+          - fuzz_index_mutate
+          - fuzz_extract
     steps:
       - uses: actions/checkout@v4
       - name: Fetch the pinned sibling repositories
