@@ -119,7 +119,7 @@ pub use source::FsSource;
 #[cfg(feature = "crawl")]
 pub use source::{CrawlConfig, CrawlScope, CrawlSource};
 #[cfg(feature = "github")]
-pub use source::{GitHubSource, GithubAuth, GithubSpec};
+pub use source::{GitHubSource, GithubAuth, GithubListing, GithubSpec};
 
 /// Everything you need for the dead-simple API, in one glob import.
 pub mod prelude {

@@ -20,7 +20,7 @@ pub use crawl::{CrawlConfig, CrawlScope, CrawlSource};
 #[cfg(feature = "fs")]
 pub use fs::FsSource;
 #[cfg(feature = "github")]
-pub use github::{GitHubSource, GithubAuth, GithubSpec};
+pub use github::{GitHubSource, GithubAuth, GithubListing, GithubSpec};
 
 use crate::error::Result;
 use crate::resource::{Page, SourceRef};

@@ -1063,15 +1063,22 @@ async fn conditional_fetch_once<F: Fetcher>(
     etag: Option<CompactString>,
 ) -> (url::Url, std::result::Result<RefreshFetch, RefreshError>) {
     let resource = Resource::new(url);
+    // A git blob SHA (a GitHub-sourced page) is not an entity tag: the fetch
+    // is unconditional and the body's hash decides whether anything changed.
+    let git = etag.as_deref().is_some_and(crate::fetch::is_git_validator);
     let opts = FetchOptions {
-        if_none_match: etag.as_deref(),
+        if_none_match: etag.as_deref().filter(|_| !git),
         max_bytes: Some(REFRESH_MAX_BYTES),
         user_agent: None,
     };
     let outcome = match fetcher.fetch(&resource, opts).await {
         Ok(got) => {
             let kind = got.meta.kind;
-            let etag = got.meta.etag;
+            // The raw host's entity tag must not replace a blob SHA: the next
+            // tree sync would then see no match and fetch every file again.
+            // With none offered, an unchanged body keeps the stored SHA and a
+            // changed one clears it (the next sync supplies the new SHA).
+            let etag = got.meta.etag.filter(|_| !git);
             match got.payload.into_bytes().await {
                 Ok(bytes) => Ok(RefreshFetch::Changed { kind, etag, bytes }),
                 Err(_) => Err(RefreshError::Transient),
@@ -1356,7 +1363,12 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
             let mut validators = self.extra_validators;
             let mut known_edges = self.extra_known_edges;
             for (d, edges) in docs.iter().zip(builder.edge_lists()) {
-                if let Some(etag) = &d.etag {
+                // A git blob SHA is not an entity tag; it is never sent.
+                if let Some(etag) = d
+                    .etag
+                    .as_ref()
+                    .filter(|e| !crate::fetch::is_git_validator(e))
+                {
                     validators.push((d.url_key, etag.clone()));
                 }
                 let children: Vec<url::Url> = edges
@@ -1605,6 +1617,26 @@ impl<'a, E: Embedder> GithubUpdateBuilder<'a, E> {
             .ingest_from(&source, &root, self.embed_batch, self.pin)
             .await?;
         report.failed = source.failed_count() as usize;
+        // Files deleted upstream: indexed under this spec, absent from the
+        // tree. Only a listing that completed can say so, and it is the
+        // unfiltered one, so narrowing depth or extensions deletes nothing.
+        if let Some(listing) = source.take_listed() {
+            // (Also drops the read snapshot, which predates the removals.)
+            let builder = self.index.materialize_builder()?;
+            let gone: Vec<url::Url> = builder
+                .documents()
+                .iter()
+                .filter(|d| !d.pinned && listing.covers(&d.url) && !listing.contains(d.url_key))
+                .filter_map(|d| url::Url::parse(&d.url).ok())
+                .collect();
+            for url in gone {
+                if builder.remove(&url) {
+                    report
+                        .pages
+                        .push(page_outcome(&url, PageChange::Removed, None));
+                }
+            }
+        }
         // SHA-unchanged files never reach the page stream; fold their
         // revalidation into the report so freshness trackers learn of it —
         // the identical contract to the crawler's 304 handling.

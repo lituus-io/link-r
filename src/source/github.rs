@@ -263,6 +263,8 @@ pub struct GitHubSource<F: Fetcher> {
     validators: HashMap<UrlKey, CompactString>,
     /// Files revalidated (SHA unchanged) during the last discover.
     revalidated: std::sync::Mutex<Vec<Url>>,
+    /// What the last discover's tree call listed; `None` until one succeeds.
+    listed: std::sync::Mutex<Option<GithubListing>>,
     /// Files whose blob fetch failed during the last discover.
     failed: std::sync::atomic::AtomicU32,
 }
@@ -282,6 +284,7 @@ impl<F: Fetcher> GitHubSource<F> {
             extensions: Vec::new(),
             validators: HashMap::new(),
             revalidated: std::sync::Mutex::new(Vec::new()),
+            listed: std::sync::Mutex::new(None),
             failed: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -351,6 +354,19 @@ impl<F: Fetcher> GitHubSource<F> {
         std::mem::take(&mut self.revalidated.lock().expect("revalidated lock poisoned"))
     }
 
+    /// Every file the most recent discover's tree call listed under the spec,
+    /// or `None` if that call did not complete (so "absent from the listing"
+    /// can never be read off a failed or truncated one).
+    ///
+    /// The listing ignores the depth, size, kind and extension filters: it
+    /// answers "does this file still exist upstream", which a narrowed sync
+    /// must not answer "no" to. A caller removes indexed files that fall under
+    /// [`GithubListing::covers`] and are not [`GithubListing::contains`]ed.
+    #[must_use]
+    pub fn take_listed(&self) -> Option<GithubListing> {
+        self.listed.lock().expect("listed lock poisoned").take()
+    }
+
     /// Files whose blob fetch failed during the most recent discover.
     #[must_use]
     pub fn failed_count(&self) -> u32 {
@@ -381,19 +397,27 @@ impl<F: Fetcher> GitHubSource<F> {
         Ok(got.payload.into_bytes().await?.to_vec())
     }
 
+    /// Whether a tree entry is a file under the spec's subdirectory.
+    fn in_subdir(&self, entry: &TreeEntry) -> bool {
+        if entry.kind != "blob" {
+            return false;
+        }
+        let sub = self.spec.subdir.as_str();
+        // "stacksfoo" must not match subdir "stacks".
+        sub.is_empty()
+            || entry
+                .path
+                .strip_prefix(sub)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     /// Whether a tree entry survives the subdir/depth/kind/extension/size
     /// filters. Returns the repo-relative path when it does.
     fn admit<'e>(&self, entry: &'e TreeEntry) -> Option<&'e str> {
-        if entry.kind != "blob" {
+        if !self.in_subdir(entry) {
             return None;
         }
         let sub = self.spec.subdir.as_str();
-        if !sub.is_empty() {
-            let rest = entry.path.strip_prefix(sub)?;
-            if !rest.starts_with('/') {
-                return None; // "stacksfoo" must not match subdir "stacks"
-            }
-        }
         if let Some(depth) = self.depth {
             let rel_start = if sub.is_empty() { 0 } else { sub.len() + 1 };
             let rel = &entry.path[rel_start..];
@@ -422,6 +446,51 @@ impl<F: Fetcher> GitHubSource<F> {
         }
         Some(&entry.path)
     }
+}
+
+/// What one tree call listed under a spec: the URL prefix the spec covers and
+/// the files that exist beneath it. See [`GitHubSource::take_listed`].
+#[derive(Clone, Debug)]
+pub struct GithubListing {
+    /// Canonical raw-URL prefix of the spec, ending in `/`.
+    prefix: String,
+    files: std::collections::HashSet<UrlKey>,
+}
+
+impl GithubListing {
+    /// Whether a canonical URL lies under the listed spec (same repository,
+    /// ref and subdirectory).
+    #[must_use]
+    pub fn covers(&self, canonical_url: &str) -> bool {
+        canonical_url.starts_with(&self.prefix)
+    }
+
+    /// Whether the listing holds a file with this canonical-URL key.
+    #[must_use]
+    pub fn contains(&self, key: UrlKey) -> bool {
+        self.files.contains(&key)
+    }
+
+    /// How many files were listed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether nothing was listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Whether a stored validator names this blob: `git:<sha>`, or the bare SHA
+/// that versions before 0.4.6 stored.
+fn names_blob(validator: &str, sha: &str) -> bool {
+    validator
+        .strip_prefix(crate::fetch::GIT_VALIDATOR_PREFIX)
+        .unwrap_or(validator)
+        == sha
 }
 
 /// Fetch one blob; the future owns its URL so many can run in a
@@ -461,6 +530,7 @@ impl<F: Fetcher> Source for GitHubSource<F> {
             // Per-discover records, mirroring the crawler.
             self.failed.store(0, std::sync::atomic::Ordering::Relaxed);
             self.revalidated.lock().expect("revalidated lock poisoned").clear();
+            *self.listed.lock().expect("listed lock poisoned") = None;
 
             // Resolve the ref: empty means "the repository's default branch".
             let ref_name = if self.spec.ref_name.is_empty() {
@@ -496,14 +566,19 @@ impl<F: Fetcher> Source for GitHubSource<F> {
             // Diff against the validators: unchanged SHAs are recorded and
             // skipped; the rest are fetched with bounded concurrency.
             let mut to_fetch: Vec<(Url, CompactString)> = Vec::new();
+            let mut files = std::collections::HashSet::new();
             for entry in &tree.tree {
+                // Existence is recorded before any filter narrows the sync.
+                if self.in_subdir(entry) {
+                    files.insert(UrlKey::from_url(&self.raw_url(&ref_name, &entry.path)?));
+                }
                 let Some(path) = self.admit(entry) else { continue };
                 let url = self.raw_url(&ref_name, path)?;
                 let sha = CompactString::from(entry.sha.as_str());
                 if self
                     .validators
                     .get(&UrlKey::from_url(&url))
-                    .is_some_and(|known| *known == sha)
+                    .is_some_and(|known| names_blob(known, &sha))
                 {
                     self.revalidated
                         .lock()
@@ -512,6 +587,18 @@ impl<F: Fetcher> Source for GitHubSource<F> {
                     continue;
                 }
                 to_fetch.push((url, sha));
+            }
+            {
+                let sub = self.spec.subdir.as_str();
+                let root = if sub.is_empty() {
+                    self.raw_url(&ref_name, "")?
+                } else {
+                    self.raw_url(&ref_name, sub)?
+                };
+                let mut prefix = crate::url_key::canonicalize(&root);
+                prefix.push('/');
+                *self.listed.lock().expect("listed lock poisoned") =
+                    Some(GithubListing { prefix, files });
             }
 
             let mut queue = to_fetch.into_iter();
@@ -525,7 +612,10 @@ impl<F: Fetcher> Source for GitHubSource<F> {
                 match outcome {
                     Ok(bytes) => {
                         let kind = ResourceKind::from_path(url.path());
-                        let resource = Resource::new(url).with_kind(kind).with_etag(sha);
+                        // Stored as `git:<sha>`: a blob SHA, not an HTTP
+                        // entity tag, and never sent as one.
+                        let validator = format!("{}{sha}", crate::fetch::GIT_VALIDATOR_PREFIX);
+                        let resource = Resource::new(url).with_kind(kind).with_etag(validator);
                         yield Page::new(resource, DocPayload::Owned(bytes));
                     }
                     Err(_) => {
