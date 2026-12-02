@@ -629,6 +629,9 @@ impl<E: Embedder> LinkIndex<E> {
             let bytes = page.payload.into_bytes().await?;
             let content_hash = xxh3_64(&bytes);
             if builder.is_unchanged(&resource.url, content_hash) {
+                // Unchanged, but verified: the fetch succeeded, so freshness
+                // (and the validator, if the server sent one) moves forward.
+                builder.touch_validated(&resource.url, now_ms(), resource.etag.as_deref());
                 report.unchanged += 1;
                 report
                     .pages
@@ -682,11 +685,42 @@ impl<E: Embedder> LinkIndex<E> {
     /// # Errors
     /// Propagates extract/embed failures; per-link fetch failures are counted, not
     /// propagated.
-    #[allow(clippy::too_many_lines)] // one linear pass over planned work
     pub async fn refresh_with<F: Fetcher>(
         &mut self,
         fetcher: &F,
         opts: RefreshOptions,
+    ) -> Result<RefreshReport> {
+        self.refresh_inner(fetcher, opts, RefreshPolicy::default())
+            .await
+    }
+
+    /// Record that these already-indexed URLs were just re-checked and found
+    /// unchanged (a crawl's `304` answers, a tree listing's matching SHAs):
+    /// their fetch timestamps advance to now. URLs that are not indexed are
+    /// ignored. Returns how many documents were touched.
+    ///
+    /// # Errors
+    /// Returns [`Error::Format`] if a mapped index cannot be materialized.
+    pub fn mark_revalidated<'u>(
+        &mut self,
+        urls: impl IntoIterator<Item = &'u url::Url>,
+    ) -> Result<usize> {
+        let mut urls = urls.into_iter().peekable();
+        if urls.peek().is_none() {
+            return Ok(0); // nothing to record: leave a mapped index mapped
+        }
+        let now = now_ms();
+        let builder = self.materialize_builder()?;
+        Ok(urls.filter(|u| builder.touch(u, now)).count())
+    }
+
+    /// [`LinkIndex::refresh_with`] under an explicit retention policy.
+    #[allow(clippy::too_many_lines)] // one linear pass over planned work
+    async fn refresh_inner<F: Fetcher>(
+        &mut self,
+        fetcher: &F,
+        opts: RefreshOptions,
+        policy: RefreshPolicy,
     ) -> Result<RefreshReport> {
         self.materialize_builder()?;
         let now = now_ms();
@@ -782,10 +816,14 @@ impl<E: Embedder> LinkIndex<E> {
                     // not once per document.
                     pending_changed.push((resource, descriptor, content_hash));
                 }
-                Err(RefreshError::Gone) => {
-                    // Dead link: evict unless pinned or eviction disabled.
+                Err(kind @ (RefreshError::Gone | RefreshError::Forbidden)) => {
+                    // Dead link: evict unless pinned or eviction disabled. A
+                    // refused one (401/403) is kept unless the caller opted in:
+                    // a lapsed token or a 403-shaped rate limit says nothing
+                    // about whether the page still exists.
+                    let evictable = matches!(kind, RefreshError::Gone) || policy.evict_forbidden;
                     let pinned = pinned_keys.contains(&crate::url_key::UrlKey::from_url(&url));
-                    if opts.evict_unreachable && !pinned && builder.remove(&url) {
+                    if evictable && opts.evict_unreachable && !pinned && builder.remove(&url) {
                         report.removed += 1;
                         report
                             .pages
@@ -819,12 +857,13 @@ impl<E: Embedder> LinkIndex<E> {
                 doc.fetched_at_ms = now;
                 doc.etag = resource.etag;
                 let url = doc.url.clone();
+                let etag = doc.etag.clone();
                 // A byte-identical body from a server that sends no ETag comes
                 // back as `Unchanged` without the record being rewritten, so the
                 // freshness stamp must be advanced here or the page is re-fetched
                 // in full on every subsequent refresh.
                 if builder.upsert(doc)? == UpsertOutcome::Unchanged {
-                    builder.touch(&url, now);
+                    builder.touch_validated(&url, now, etag.as_deref());
                     report.unchanged += 1;
                     report
                         .pages
@@ -960,10 +999,20 @@ enum RefreshFetch {
     },
 }
 
+/// Retention choices that are not part of [`RefreshOptions`] (whose fields are
+/// public, so it cannot grow one within a minor release).
+#[derive(Clone, Copy, Debug, Default)]
+struct RefreshPolicy {
+    /// Treat `401`/`403` like `404`: evict. Off by default.
+    evict_forbidden: bool,
+}
+
 /// A refresh fetch failure, classified for the retention policy.
 enum RefreshError {
-    /// The link is gone (404/410) or access was denied — a candidate for eviction.
+    /// The link is gone (404/410) — evicted.
     Gone,
+    /// Access was refused (401/403) — kept, unless the caller opted to evict.
+    Forbidden,
     /// A transient failure (timeout/5xx/etc.) — keep and retry next time.
     Transient,
 }
@@ -991,9 +1040,10 @@ async fn conditional_fetch<F: Fetcher>(
             }
         }
         Err(Error::NotModified { .. }) => Ok(RefreshFetch::NotModified),
-        Err(
-            Error::NotFound { .. } | Error::PermissionDenied { .. } | Error::Unauthenticated { .. },
-        ) => Err(RefreshError::Gone),
+        Err(Error::NotFound { .. } | Error::Http { status: 410, .. }) => Err(RefreshError::Gone),
+        Err(Error::PermissionDenied { .. } | Error::Unauthenticated { .. }) => {
+            Err(RefreshError::Forbidden)
+        }
         Err(_) => Err(RefreshError::Transient),
     };
     (resource.url, outcome)
@@ -1312,7 +1362,9 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
         // never reach ingest_from — fold them into the report here or the
         // caller (and any freshness tracker behind it) never learns the check
         // happened and the page's revalidation interval can never grow.
-        for url in source.take_revalidated() {
+        let revalidated = source.take_revalidated();
+        self.index.mark_revalidated(&revalidated)?;
+        for url in revalidated {
             report.unchanged += 1;
             report
                 .pages
@@ -1513,7 +1565,9 @@ impl<'a, E: Embedder> GithubUpdateBuilder<'a, E> {
         // SHA-unchanged files never reach the page stream; fold their
         // revalidation into the report so freshness trackers learn of it —
         // the identical contract to the crawler's 304 handling.
-        for url in source.take_revalidated() {
+        let revalidated = source.take_revalidated();
+        self.index.mark_revalidated(&revalidated)?;
+        for url in revalidated {
             report.unchanged += 1;
             report
                 .pages
@@ -1529,6 +1583,7 @@ pub struct RefreshBuilder<'a, E = DefaultEmbedder> {
     opts: RefreshOptions,
     auth: Box<dyn DynAuthProvider>,
     scoped_host: Option<CompactString>,
+    policy: RefreshPolicy,
 }
 
 impl<E> std::fmt::Debug for RefreshBuilder<'_, E> {
@@ -1546,6 +1601,7 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
             opts: RefreshOptions::default(),
             auth: Box::new(AnonymousAuth),
             scoped_host: None,
+            policy: RefreshPolicy::default(),
         }
     }
 
@@ -1564,10 +1620,22 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
         self
     }
 
-    /// Whether to evict unpinned links that are gone/denied on refresh (default true).
+    /// Whether to evict unpinned links that are gone (`404`/`410`) on refresh
+    /// (default true).
     #[must_use]
     pub fn evict_unreachable(mut self, evict: bool) -> Self {
         self.opts.evict_unreachable = evict;
+        self
+    }
+
+    /// Also evict links whose refresh is refused (`401`/`403`). Off by
+    /// default: a refusal usually means the credential lapsed or the host is
+    /// rate limiting, not that the page is gone, and evicting on it lets one
+    /// expired token empty a private knowledge base. Has no effect when
+    /// [`evict_unreachable`](Self::evict_unreachable) is off.
+    #[must_use]
+    pub fn evict_forbidden(mut self, evict: bool) -> Self {
+        self.policy.evict_forbidden = evict;
         self
     }
 
@@ -1620,7 +1688,9 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
     /// Propagates extract/embed failures; per-link fetch failures are counted.
     pub async fn run(self) -> Result<RefreshReport> {
         let fetcher = HttpFetcher::with_client(self.index.http_client()?, self.auth);
-        self.index.refresh_with(&fetcher, self.opts).await
+        self.index
+            .refresh_inner(&fetcher, self.opts, self.policy)
+            .await
     }
 }
 

@@ -19,9 +19,10 @@ use link_r::UrlKeyExt as _;
 // ---- retry classification -------------------------------------------------
 
 /// A 403 used to be classified as a retriable rate limit, so a permanently
-/// forbidden URL was retried on every pass and never reached the eviction path
-/// that was supposed to remove it. Access failures are terminal; only genuinely
-/// transient conditions may be retried.
+/// forbidden URL was retried on every pass. Access failures are terminal; only
+/// genuinely transient conditions may be retried. (Terminal is not the same as
+/// evictable: what refresh removes is pinned in tests/refresh_http.rs -- a
+/// `404`/`410` is, a `401`/`403` is not unless asked.)
 #[test]
 fn access_failures_are_terminal_and_transient_ones_are_not() {
     // Terminal: retrying cannot change the answer.

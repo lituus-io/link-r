@@ -186,6 +186,10 @@ impl<A: AuthProvider> Fetcher for HttpFetcher<A> {
                 304 => return Err(Error::not_modified(resource.url.as_str())),
                 401 => return Err(Error::unauthenticated(resource.url.as_str())),
                 403 => return Err(Error::permission_denied(resource.url.as_str())),
+                // A definite absence, distinct from the other 4xx answers: the
+                // refresh retention policy evicts on it, and it used to arrive
+                // as a generic `Http` error that nothing matched.
+                404 => return Err(Error::not_found(resource.url.as_str())),
                 429 => return Err(rate_limited(&resp)),
                 s if s >= 400 => {
                     return Err(Error::http(s, resource.url.as_str()));

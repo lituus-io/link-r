@@ -289,6 +289,27 @@ impl IndexBuilder {
         }
     }
 
+    /// Record a successful re-check of an existing document: advance its fetch
+    /// timestamp and, when the check returned one, replace its validator.
+    /// Returns whether the document was present.
+    ///
+    /// A re-crawl that finds a page unchanged (same body, or a `304`) has
+    /// verified it as surely as a refresh has, so it must move the same clock;
+    /// otherwise an age limit evicts pages that were confirmed live moments ago.
+    #[cfg(any(feature = "crawl", test))]
+    pub(crate) fn touch_validated(&mut self, url: &Url, now_ms: u64, etag: Option<&str>) -> bool {
+        let key = UrlKey::from_url(url);
+        let Some(&id) = self.url_index.get(&key) else {
+            return false;
+        };
+        let doc = &mut self.meta[id as usize];
+        doc.fetched_at_ms = now_ms;
+        if let Some(etag) = etag {
+            doc.etag = Some(CompactString::from(etag));
+        }
+        true
+    }
+
     /// Set the `pinned` flag on every document whose URL starts with `url_prefix`.
     /// Returns how many documents changed state.
     pub fn set_pinned(&mut self, url_prefix: &str, pinned: bool) -> usize {
