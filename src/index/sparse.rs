@@ -307,6 +307,14 @@ impl Bm25 {
             if docs.len() as usize != df {
                 return Err(Error::format("BM25 df mismatch"));
             }
+            // A posting indexes `doc_len` at score time and the metadata table
+            // when hits are read, so an id past the corpus must be refused
+            // here: the container checksum proves integrity, not validity.
+            if docs.max().is_some_and(|max| max >= doc_count) {
+                return Err(Error::format(
+                    "BM25 posting names a document past doc_count",
+                ));
+            }
             let mut tf = Vec::with_capacity(df.min(r.remaining()));
             for _ in 0..df {
                 tf.push(r.u16()?);
@@ -449,5 +457,27 @@ mod tests {
     fn empty_corpus_scores_nothing() {
         let bm = Bm25::build(&[], DEFAULT_K1, DEFAULT_B);
         assert!(bm.score(&terms(&["cat"]), None, 10).is_empty());
+    }
+
+    /// A posting may only name documents the index holds. An image whose BM25
+    /// section was built over more documents than its metadata (checksums
+    /// intact) used to load and then index past `doc_len` on the first search.
+    #[test]
+    fn a_posting_past_doc_count_is_refused() {
+        let mut docs = vec![Vec::new(); 6];
+        docs[5] = terms(&["needle"]);
+        let mut bytes = Bm25::build(&docs, DEFAULT_K1, DEFAULT_B).to_bytes();
+        // Claim a one-document corpus: doc_count is the u32 after k1, b, avgdl.
+        // The five trailing doc_len entries then shift the term table, so the
+        // payload is rebuilt rather than patched in place.
+        let mut patched = Vec::new();
+        patched.extend_from_slice(&bytes[..12]);
+        patched.extend_from_slice(&1u32.to_le_bytes());
+        patched.extend_from_slice(&bytes[16..20]); // term_count
+        patched.extend_from_slice(&bytes[20..24]); // doc_len[0]
+        patched.extend_from_slice(&bytes[20 + 6 * 4..]); // the term table
+        bytes = patched;
+        let err = Bm25::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("past doc_count"), "{err}");
     }
 }

@@ -233,21 +233,38 @@ fn path_tags(resource: &Resource) -> SmallVec<[CompactString; 8]> {
     tags
 }
 
+/// The longest prefix of `s` holding at most `max_chars` characters, cut on a
+/// character boundary. Slicing a `str` at a byte offset panics inside a
+/// multibyte character, so every "first N of this text" in the extractors goes
+/// through here.
+#[must_use]
+pub(crate) fn char_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((end, _)) => &s[..end],
+        None => s,
+    }
+}
+
 fn make_snippet(body: &str) -> CompactString {
     let mut snippet = String::with_capacity(SNIPPET_CHARS);
     let mut prev_space = false;
+    // Counted as it grows: recounting the snippet per character made this
+    // quadratic in the snippet length.
+    let mut count = 0usize;
     for ch in body.chars() {
-        if snippet.chars().count() >= SNIPPET_CHARS {
+        if count >= SNIPPET_CHARS {
             break;
         }
         if ch.is_whitespace() {
             if !prev_space && !snippet.is_empty() {
                 snippet.push(' ');
                 prev_space = true;
+                count += 1;
             }
         } else {
             snippet.push(ch);
             prev_space = false;
+            count += 1;
         }
     }
     CompactString::from(snippet.trim())

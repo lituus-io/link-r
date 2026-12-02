@@ -287,6 +287,9 @@ impl Index {
             .section(SectionKind::Bm25)?
             .ok_or_else(|| Error::format("missing BM25 section"))?;
         let bm25 = Bm25::from_bytes(&bm25_bytes)?;
+        if bm25.doc_count() as usize != doc_count {
+            return Err(Error::format("BM25 doc-count mismatch"));
+        }
 
         // The link graph is optional (flag-gated); absent ⇒ empty edges.
         let edges = if h.flags & flags::LINK_GRAPH != 0 {

@@ -189,3 +189,80 @@ fn the_edge_section_round_trips_including_empty_lists() {
     trailing.push(0);
     assert!(link_r::index::graph::decode(&trailing).is_err());
 }
+
+// ---- images that are intact but not valid ----------------------------------
+
+/// The container checksum proves an image is the one that was written, not
+/// that what was written is coherent. An image whose BM25 section names a
+/// document its metadata does not hold loaded cleanly and panicked on the
+/// first search that matched the term -- reachable from `Remote::load` and
+/// `LinkIndex::from_bytes`, which read images this process did not write.
+#[test]
+fn an_image_whose_postings_outrun_its_documents_is_refused() {
+    use link_r::index::format::{flags, sflags, zstd_section, Header, IndexWriter, SectionKind};
+    use link_r::index::sparse::Bm25;
+    use link_r::index::{meta, DocMeta, Index};
+
+    let docs = vec![DocMeta {
+        url: "https://x.dev/a".into(),
+        url_key: UrlKey::parse("https://x.dev/a").unwrap(),
+        kind: ResourceKind::Html,
+        content_hash: 1,
+        doc_len: 1,
+        title: None,
+        snippet: "s".into(),
+        lang: None,
+        tags: smallvec::SmallVec::new(),
+        fetched_at_ms: 0,
+        pinned: false,
+        etag: None,
+    }];
+    let build = |bm25_docs: usize| {
+        let mut doc_terms = vec![Vec::new(); bm25_docs];
+        doc_terms[bm25_docs - 1].push(compact_str::CompactString::from("needle"));
+        let bm25 = Bm25::build(&doc_terms, 1.2, 0.75);
+        let mut w = IndexWriter::new(Header {
+            flags: flags::META_FRESHNESS,
+            dim: 2,
+            doc_count: 1,
+            metric: 0,
+            embedder_id: 7,
+            bm25_k1_bits: 1.2f32.to_bits(),
+            bm25_b_bits: 0.75f32.to_bits(),
+            avgdl_bits: 1.0f32.to_bits(),
+        });
+        w.add_section(
+            SectionKind::DocMeta,
+            sflags::ZSTD,
+            zstd_section(&meta::encode(&docs), 3),
+        );
+        let dense: Vec<u8> = [1.0f32, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        w.add_section(SectionKind::Dense, 0, dense);
+        w.add_section(SectionKind::Bm25, 0, bm25.to_bytes());
+        bytes::Bytes::from(w.finish())
+    };
+    // The coherent image (BM25 over the one document) loads...
+    assert!(Index::from_bytes(build(1)).is_ok());
+    // ...and the same image with a BM25 section built over six does not.
+    let err = Index::from_bytes(build(6)).unwrap_err();
+    assert!(matches!(err, Error::Format { .. }), "{err}");
+}
+
+// ---- text that is not ASCII -------------------------------------------------
+
+/// A plain-text page whose first line carried a multibyte character across
+/// byte 120 panicked the extractor, and with it the whole crawl.
+#[test]
+fn a_long_non_ascii_first_line_does_not_panic_the_extractor() {
+    use link_r::extract::{AutoExtractor, Extractor};
+    use link_r::resource::Resource;
+
+    let mut line = "a".repeat(119);
+    line.push('\u{e9}');
+    line.push_str(" tail\nbody body body\n");
+    for path in ["notes.txt", "data.json", "LICENSE"] {
+        let r = Resource::new(url::Url::parse(&format!("https://x.dev/{path}")).unwrap());
+        let d = AutoExtractor.extract(&r, line.as_bytes()).unwrap();
+        assert!(!d.is_empty());
+    }
+}
