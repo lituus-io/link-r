@@ -34,6 +34,11 @@ use std::sync::{Mutex, PoisonError};
 
 const MAGIC: u32 = 0x4D52_4E4C; // "LNRM"
 const VERSION: u16 = 1;
+/// Images kept after a publish: the current one and the one before it. A
+/// replica reads `HEAD`, then the image `HEAD` names; deleting that image the
+/// moment `HEAD` moves fails every replica caught between the two reads.
+const RETAINED_GENERATIONS: u64 = 2;
+
 /// `HEAD`'s sealed body: generation, length and checksum of the image.
 const HEAD_BODY: usize = 24;
 
@@ -268,8 +273,10 @@ impl<'o, O: ObjectStore> Remote<'o, O> {
     }
 
     /// Publish `index` if its image differs from the published one. Uploads a
-    /// new generation create-only, then swaps `HEAD` conditionally; the
-    /// previous image is removed afterwards (best effort).
+    /// new generation create-only, then swaps `HEAD` conditionally. The image
+    /// before the previous one is removed afterwards (best effort): the
+    /// previous one is kept for a replica that read `HEAD` just before the
+    /// swap and has yet to fetch the image it names.
     pub fn publish<'a, E: Embedder>(
         &'a self,
         index: &'a LinkIndex<E>,
@@ -310,11 +317,10 @@ impl<'o, O: ObjectStore> Remote<'o, O> {
             .await
             .map_err(|e| self.forget(e))?;
             self.remember(Some(Seen { head_gen, head }));
-            if let Some(p) = prev {
-                let _ = self
-                    .objects
-                    .delete(&self.index_key(p.head.generation))
-                    .await;
+            if let Some(stale) = head.generation.checked_sub(RETAINED_GENERATIONS) {
+                if stale > 0 {
+                    let _ = self.objects.delete(&self.index_key(stale)).await;
+                }
             }
             Ok(Published {
                 generation: head.generation,
