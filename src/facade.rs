@@ -729,10 +729,14 @@ impl<E: Embedder> LinkIndex<E> {
 
         // Plan the work up front (immutable read of the builder), then mutate.
         let mut evict: Vec<url::Url> = Vec::new();
-        let mut stale: Vec<(url::Url, Option<CompactString>)> = Vec::new();
+        // Each stale entry: the URL to request (the form the page was last
+        // fetched under -- the canonical URL drops a trailing slash and sorts
+        // the query, which is not always the same resource), its validator,
+        // and whether a "gone" answer should be retried with a trailing slash.
+        let mut stale: Vec<(url::Url, Option<CompactString>, bool)> = Vec::new();
         {
             let builder = self.builder.as_ref().expect("materialized");
-            for d in builder.documents() {
+            for (i, d) in builder.documents().iter().enumerate() {
                 if let Some(filter) = &opts.urls {
                     if !filter.contains(&d.url_key) {
                         continue;
@@ -742,7 +746,7 @@ impl<E: Embedder> LinkIndex<E> {
                 if !d.pinned {
                     if let Some(max_age) = opts.max_age {
                         if u128::from(age) > max_age.as_millis() {
-                            if let Ok(url) = url::Url::parse(&d.url) {
+                            if let Some(url) = builder.fetch_target(i) {
                                 evict.push(url);
                             }
                             continue; // evicted without a fetch
@@ -750,8 +754,14 @@ impl<E: Embedder> LinkIndex<E> {
                     }
                 }
                 if u128::from(age) >= opts.ttl.as_millis() {
-                    if let Ok(url) = url::Url::parse(&d.url) {
-                        stale.push((url, d.etag.clone()));
+                    if let Some(url) = builder.fetch_target(i) {
+                        // No recorded request form (an index from before one
+                        // was kept, or a page fetched under its canonical
+                        // URL): a directory-shaped path may really live at
+                        // `path/`, so that is tried before the page is
+                        // declared gone.
+                        let retry_slash = !builder.has_fetch_url(i) && slash_candidate(&url);
+                        stale.push((url, d.etag.clone(), retry_slash));
                     }
                 }
             }
@@ -781,9 +791,9 @@ impl<E: Embedder> LinkIndex<E> {
         let mut in_flight = FuturesUnordered::new();
         loop {
             while in_flight.len() < concurrency && idx < stale.len() {
-                let (url, etag) = stale[idx].clone();
+                let (url, etag, retry_slash) = stale[idx].clone();
                 idx += 1;
-                in_flight.push(conditional_fetch(fetcher, url, etag));
+                in_flight.push(conditional_fetch(fetcher, url, etag, retry_slash));
             }
             let Some((url, outcome)) = in_flight.next().await else {
                 break;
@@ -1020,6 +1030,34 @@ enum RefreshError {
 /// One conditional (`If-None-Match`) fetch, owning its URL so the borrow handed to
 /// [`Fetcher::fetch`] lives inside the future.
 async fn conditional_fetch<F: Fetcher>(
+    fetcher: &F,
+    url: url::Url,
+    etag: Option<CompactString>,
+    retry_slash: bool,
+) -> (url::Url, std::result::Result<RefreshFetch, RefreshError>) {
+    let (url, outcome) = conditional_fetch_once(fetcher, url, etag).await;
+    if retry_slash && matches!(outcome, Err(RefreshError::Gone)) {
+        let mut with_slash = url.clone();
+        with_slash.set_path(&format!("{}/", url.path()));
+        // Unconditional: the stored validator belongs to whatever answered
+        // before, and only a real body may rescue the page.
+        let (alt, retried) = conditional_fetch_once(fetcher, with_slash, None).await;
+        if retried.is_ok() {
+            return (alt, retried);
+        }
+    }
+    (url, outcome)
+}
+
+/// Whether `url` could be a directory whose trailing slash canonicalization
+/// removed: a non-root path that does not end in `/` and whose last segment
+/// has no extension.
+fn slash_candidate(url: &url::Url) -> bool {
+    let path = url.path();
+    path.len() > 1 && !path.ends_with('/') && !path.rsplit('/').next().unwrap_or("").contains('.')
+}
+
+async fn conditional_fetch_once<F: Fetcher>(
     fetcher: &F,
     url: url::Url,
     etag: Option<CompactString>,
@@ -1307,8 +1345,11 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
         let (validators, known_edges) = {
             let builder = self.index.builder.as_ref().expect("materialized");
             let docs = builder.documents();
-            let by_key: std::collections::HashMap<crate::url_key::UrlKey, &str> =
-                docs.iter().map(|d| (d.url_key, d.url.as_str())).collect();
+            let by_key: std::collections::HashMap<crate::url_key::UrlKey, usize> = docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (d.url_key, i))
+                .collect();
             // Caller-supplied seeds first: CrawlSource collects these into
             // maps, so the index-derived entries appended below overwrite on
             // conflict — within a session the index is the fresher source.
@@ -1321,7 +1362,9 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
                 let children: Vec<url::Url> = edges
                     .iter()
                     .filter_map(|k| by_key.get(k))
-                    .filter_map(|u| url::Url::parse(u).ok())
+                    // Under the form each child was fetched as, so a 304 on
+                    // the parent re-requests `/docs/`, not `/docs`.
+                    .filter_map(|&i| builder.fetch_target(i))
                     .collect();
                 if !children.is_empty() {
                     known_edges.push((d.url_key, children));

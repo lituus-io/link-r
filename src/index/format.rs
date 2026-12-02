@@ -59,6 +59,10 @@ pub enum SectionKind {
     /// Per-document outbound link graph (fixed-width u32 count + u64
     /// canonical-URL keys per document — see `index::graph::encode`).
     Edges = 7,
+    /// The as-fetched URL of each document whose request form differs from its
+    /// canonical URL (see `index::fetch_url`). Optional: absent when none
+    /// differs, and ignored by readers that predate it.
+    FetchUrls = 8,
 }
 
 /// Section flag bits.

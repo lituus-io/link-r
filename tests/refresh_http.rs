@@ -216,3 +216,113 @@ async fn a_recrawl_keeps_validators_current() {
     let a = site.seen().into_iter().find(|s| s.path == "/kb/a").unwrap();
     assert!(a.head.contains("if-none-match: \"a2\""), "{}", a.head);
 }
+
+/// The canonical URL of `/docs/` is `/docs`, and those are different resources
+/// to a server that does not redirect between them. Refresh must ask for the
+/// form the page was fetched under; asking for the canonical one read as a
+/// `404`, which (now that a `404` evicts) would delete a live page.
+#[tokio::test]
+async fn refresh_requests_the_form_a_page_was_fetched_under() {
+    let site = Site::start();
+    site.set(
+        "/docs/",
+        Route::html("root", &["/docs/guide/", "/docs/s?z=1&a=2"]),
+    )
+    .set("/docs/guide/", Route::html("guide", &[]))
+    .set("/docs/s?z=1&a=2", Route::html("search", &[]));
+    let mut idx = LinkIndex::in_memory().unwrap();
+    let report = idx.update(site.url("/docs/")).depth(1).run().await.unwrap();
+    assert_eq!(report.added, 3, "{report:?}");
+    // Identity and display stay canonical.
+    assert_eq!(
+        urls(&idx),
+        vec![
+            site.url("/docs"),
+            site.url("/docs/guide"),
+            site.url("/docs/s?a=2&z=1")
+        ]
+    );
+
+    site.clear_seen();
+    let report = idx.refresh().ttl(Duration::ZERO).run().await.unwrap();
+    assert_eq!(
+        (report.unchanged, report.removed, report.failed),
+        (3, 0, 0),
+        "{report:?}"
+    );
+    let mut asked = site.paths();
+    asked.sort();
+    assert_eq!(asked, vec!["/docs/", "/docs/guide/", "/docs/s?z=1&a=2"]);
+
+    // The same holds after a save and reopen: the form is persisted.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kb.lnkr");
+    idx.save_as(&path).unwrap();
+    let mut reopened = LinkIndex::open(&path).unwrap();
+    site.clear_seen();
+    let report = reopened.refresh().ttl(Duration::ZERO).run().await.unwrap();
+    assert_eq!((report.unchanged, report.removed), (3, 0), "{report:?}");
+    assert!(site
+        .paths()
+        .iter()
+        .all(|p| p != "/docs" && p != "/docs/guide"));
+}
+
+/// An index written before the request form was kept has only canonical URLs.
+/// A directory-shaped one that answers `404` is retried with its slash before
+/// being evicted; a file-shaped one, or one that is really gone, is not rescued.
+#[tokio::test]
+async fn a_page_without_a_recorded_form_is_retried_with_its_slash_before_eviction() {
+    use link_r::source::Source;
+    use link_r::{DocPayload, Page, Resource, SourceRef};
+
+    /// Hands the index canonical (slash-stripped) URLs, as an older index holds.
+    struct Canonical(Vec<String>);
+    impl Source for Canonical {
+        type Pages<'a> = futures::stream::Iter<std::vec::IntoIter<link_r::Result<Page<'a>>>>;
+        fn kind(&self) -> &'static str {
+            "canonical"
+        }
+        fn discover<'a>(&'a self, _root: &'a SourceRef) -> Self::Pages<'a> {
+            let pages: Vec<link_r::Result<Page<'a>>> = self
+                .0
+                .iter()
+                .map(|u| {
+                    Ok(Page::new(
+                        Resource::new(url::Url::parse(u).unwrap())
+                            .with_kind(link_r::ResourceKind::Html),
+                        DocPayload::Owned(bytes::Bytes::from(
+                            "<html><title>old</title><p>old words</p></html>",
+                        )),
+                    ))
+                })
+                .collect();
+            futures::stream::iter(pages)
+        }
+    }
+
+    let site = Site::start();
+    site.set("/docs/", Route::html("root", &[]));
+    site.set("/docs/file.html", Route::status(404));
+    let mut idx = LinkIndex::in_memory().unwrap();
+    let source = Canonical(vec![
+        site.url("/docs"),           // lives at /docs/
+        site.url("/docs/gone"),      // gone under either form
+        site.url("/docs/file.html"), // a file: no slash retry
+    ]);
+    let root = SourceRef::http(&site.url("/docs")).unwrap();
+    idx.ingest_from(&source, &root, 8, false).await.unwrap();
+    assert_eq!(idx.len(), 3);
+
+    let report = idx.refresh().ttl(Duration::ZERO).run().await.unwrap();
+    assert_eq!((report.refreshed, report.removed), (1, 2), "{report:?}");
+    assert_eq!(urls(&idx), vec![site.url("/docs")]);
+    let asked = site.paths();
+    assert!(asked.contains(&"/docs/gone/".to_owned()));
+    assert!(!asked.contains(&"/docs/file.html/".to_owned()));
+
+    // The rescue recorded the working form: the next refresh asks once.
+    site.clear_seen();
+    idx.refresh().ttl(Duration::ZERO).run().await.unwrap();
+    assert_eq!(site.paths(), vec!["/docs/"]);
+}

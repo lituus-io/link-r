@@ -78,6 +78,9 @@ pub struct IndexBuilder {
     doc_terms: Vec<Vec<CompactString>>,
     /// Per-document outbound edges (canonical-URL keys), parallel to `meta`.
     edges: Vec<Vec<UrlKey>>,
+    /// Per-document as-fetched URL where it differs from the canonical one,
+    /// parallel to `meta` (see [`crate::index::fetch_url`]).
+    fetch_urls: Vec<Option<Box<str>>>,
     url_index: HashMap<UrlKey, DocId>,
 }
 
@@ -95,6 +98,7 @@ impl IndexBuilder {
             dense: Vec::new(),
             doc_terms: Vec::new(),
             edges: Vec::new(),
+            fetch_urls: Vec::new(),
             url_index: HashMap::new(),
         }
     }
@@ -121,6 +125,7 @@ impl IndexBuilder {
         dense: Vec<f32>,
         doc_terms: Vec<Vec<CompactString>>,
         edges: Vec<Vec<UrlKey>>,
+        fetch_urls: Vec<Option<Box<str>>>,
         url_index: HashMap<UrlKey, DocId>,
     ) -> Self {
         Self {
@@ -133,6 +138,7 @@ impl IndexBuilder {
             dense,
             doc_terms,
             edges,
+            fetch_urls,
             url_index,
         }
     }
@@ -184,6 +190,7 @@ impl IndexBuilder {
             self.meta.clone(),
             self.dense.clone(),
             self.edges.clone(),
+            self.fetch_urls.clone(),
             self.url_index.clone(),
         )
     }
@@ -201,6 +208,8 @@ impl IndexBuilder {
         }
         let url_key = UrlKey::from_url(&doc.url);
         let doc_len = doc.terms.len() as u32;
+        let canonical = crate::url_key::canonicalize(&doc.url);
+        let fetch_url = crate::index::fetch_url::request_form(&doc.url, &canonical);
 
         let mut vector = doc.vector;
         if self.metric.normalizes() {
@@ -210,7 +219,7 @@ impl IndexBuilder {
             // Store the canonical form (drops userinfo/fragment, sorts query) so a
             // credential in the URL is never persisted and the display URL matches
             // the dedup key.
-            url: crate::url_key::canonicalize(&doc.url),
+            url: canonical,
             url_key,
             kind: doc.kind,
             content_hash: doc.content_hash,
@@ -226,6 +235,8 @@ impl IndexBuilder {
 
         if let Some(&id) = self.url_index.get(&url_key) {
             let id_usize = id as usize;
+            // Either way the page was just fetched under this form.
+            self.fetch_urls[id_usize] = fetch_url;
             if self.meta[id_usize].content_hash == doc.content_hash {
                 return Ok(UpsertOutcome::Unchanged);
             }
@@ -244,6 +255,7 @@ impl IndexBuilder {
             self.dense.extend_from_slice(&vector);
             self.doc_terms.push(doc.terms);
             self.edges.push(doc.edges);
+            self.fetch_urls.push(fetch_url);
             Ok(UpsertOutcome::Added)
         }
     }
@@ -264,6 +276,7 @@ impl IndexBuilder {
         self.meta.swap_remove(id);
         self.doc_terms.swap_remove(id);
         self.edges.swap_remove(id);
+        self.fetch_urls.swap_remove(id);
         let dim = self.dim;
         if id != last {
             // Move the last dense row into the freed slot, then fix its id mapping.
@@ -307,7 +320,33 @@ impl IndexBuilder {
         if let Some(etag) = etag {
             doc.etag = Some(CompactString::from(etag));
         }
+        self.fetch_urls[id as usize] = crate::index::fetch_url::request_form(url, &doc.url);
         true
+    }
+
+    /// The URL to request for document `id`: the form it was last fetched
+    /// under when that differs from the canonical URL, else the canonical URL.
+    ///
+    /// A recorded form is used only if it still canonicalizes to this
+    /// document's key, so an image cannot redirect a document's refresh to a
+    /// different resource than the one it is indexed as.
+    #[cfg(feature = "crawl")]
+    pub(crate) fn fetch_target(&self, id: usize) -> Option<Url> {
+        let doc = self.meta.get(id)?;
+        let recorded = self
+            .fetch_urls
+            .get(id)
+            .and_then(Option::as_deref)
+            .and_then(|u| Url::parse(u).ok())
+            .filter(|u| UrlKey::from_url(u) == doc.url_key);
+        recorded.or_else(|| Url::parse(&doc.url).ok())
+    }
+
+    /// Whether a request form is recorded for document `id` (so it need not be
+    /// guessed).
+    #[cfg(feature = "crawl")]
+    pub(crate) fn has_fetch_url(&self, id: usize) -> bool {
+        self.fetch_urls.get(id).is_some_and(Option::is_some)
     }
 
     /// Set the `pinned` flag on every document whose URL starts with `url_prefix`.
@@ -358,6 +397,7 @@ impl IndexBuilder {
             self.meta,
             self.dense,
             self.edges,
+            self.fetch_urls,
             self.url_index,
         )
     }
@@ -373,6 +413,7 @@ impl IndexBuilder {
             &self.meta,
             &self.dense,
             &self.edges,
+            &self.fetch_urls,
             &bm25,
         )
     }
@@ -512,5 +553,111 @@ mod tests {
         b.upsert(doc("https://x.dev/docs/a", 2, &["a2"], vec![0.5, 0.5]))
             .unwrap();
         assert!(b.documents()[0].pinned, "pin must survive re-crawl");
+    }
+
+    fn fetch_urls(b: &IndexBuilder) -> Vec<Option<&str>> {
+        b.fetch_urls.iter().map(Option::as_deref).collect()
+    }
+
+    /// The as-fetched table is one more column parallel to `meta`: every
+    /// mutation that moves a document must move its entry with it.
+    #[test]
+    fn fetch_urls_stay_aligned_through_every_mutation() {
+        let mut b = IndexBuilder::new(2, Metric::Cosine, 1);
+        b.upsert(doc("https://x.dev/a/", 1, &["a"], vec![1.0, 0.0]))
+            .unwrap();
+        b.upsert(doc("https://x.dev/b", 1, &["b"], vec![0.0, 1.0]))
+            .unwrap();
+        b.upsert(doc("https://x.dev/s?z=1&a=2", 1, &["c"], vec![0.7, 0.7]))
+            .unwrap();
+        assert_eq!(
+            fetch_urls(&b),
+            vec![
+                Some("https://x.dev/a/"),
+                None,
+                Some("https://x.dev/s?z=1&a=2")
+            ]
+        );
+        // The canonical URL is still what is stored and displayed.
+        assert_eq!(b.documents()[0].url, "https://x.dev/a");
+
+        // Removing the first swaps the last into its slot, entry and all.
+        assert!(b.remove(&Url::parse("https://x.dev/a").unwrap()));
+        assert_eq!(fetch_urls(&b), vec![Some("https://x.dev/s?z=1&a=2"), None]);
+        assert_eq!(b.documents()[0].url, "https://x.dev/s?a=2&z=1");
+
+        // A content change under a different form records the new form; an
+        // unchanged re-fetch does too (it is the form that just worked).
+        b.upsert(doc("https://x.dev/b/", 2, &["b2"], vec![0.0, 1.0]))
+            .unwrap();
+        assert_eq!(fetch_urls(&b)[1], Some("https://x.dev/b/"));
+        b.upsert(doc("https://x.dev/b", 2, &["b2"], vec![0.0, 1.0]))
+            .unwrap();
+        assert_eq!(fetch_urls(&b)[1], None);
+        assert!(b.touch_validated(&Url::parse("https://x.dev/b/").unwrap(), 9, Some("\"e\"")));
+        assert_eq!(fetch_urls(&b)[1], Some("https://x.dev/b/"));
+        assert_eq!(b.documents()[1].fetched_at_ms, 9);
+        assert_eq!(b.documents()[1].etag.as_deref(), Some("\"e\""));
+
+        // The table survives serialize -> load -> builder, and the loaded
+        // index answers by key.
+        let index = Index::from_bytes(bytes::Bytes::from(b.serialize())).unwrap();
+        let key = |u: &str| UrlKey::from_url(&Url::parse(u).unwrap());
+        assert_eq!(
+            index.fetch_url(key("https://x.dev/b")),
+            Some("https://x.dev/b/")
+        );
+        assert_eq!(
+            index.fetch_url(key("https://x.dev/s?a=2&z=1")),
+            Some("https://x.dev/s?z=1&a=2")
+        );
+        assert_eq!(index.fetch_url(key("https://x.dev/missing")), None);
+        let again = index.into_builder().unwrap();
+        assert_eq!(fetch_urls(&again), fetch_urls(&b));
+        assert_eq!(again.serialize(), b.serialize());
+    }
+
+    /// A credential in the fetched URL must not reach the as-fetched table
+    /// any more than it reaches the canonical URL.
+    #[test]
+    fn the_fetch_url_never_carries_userinfo_or_a_fragment() {
+        let mut b = IndexBuilder::new(2, Metric::Cosine, 1);
+        b.upsert(doc(
+            "https://user:hunter2@x.dev/a/#frag",
+            1,
+            &["a"],
+            vec![1.0, 0.0],
+        ))
+        .unwrap();
+        assert_eq!(fetch_urls(&b), vec![Some("https://x.dev/a/")]);
+        let image = b.serialize();
+        // The section is zstd-compressed, so check the decoded table and the
+        // raw image both.
+        let index = Index::from_bytes(bytes::Bytes::from(image.clone())).unwrap();
+        let key = UrlKey::from_url(&Url::parse("https://x.dev/a").unwrap());
+        assert_eq!(index.fetch_url(key), Some("https://x.dev/a/"));
+        assert!(!image.windows(7).any(|w| w == b"hunter2"));
+    }
+
+    /// An index in which no request form differs writes no section, so it is
+    /// byte-identical to what a version without the section would write.
+    #[test]
+    fn no_differing_form_means_no_section() {
+        use crate::index::format::{IndexFile, SectionKind};
+        let mut b = IndexBuilder::new(2, Metric::Cosine, 1);
+        b.upsert(doc("https://x.dev/a", 1, &["a"], vec![1.0, 0.0]))
+            .unwrap();
+        let plain = b.serialize();
+        assert!(IndexFile::parse(&plain)
+            .unwrap()
+            .section_range(SectionKind::FetchUrls)
+            .is_none());
+        b.upsert(doc("https://x.dev/b/", 1, &["b"], vec![0.0, 1.0]))
+            .unwrap();
+        let with = b.serialize();
+        assert!(IndexFile::parse(&with)
+            .unwrap()
+            .section_range(SectionKind::FetchUrls)
+            .is_some());
     }
 }
