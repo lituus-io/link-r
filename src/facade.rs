@@ -1384,7 +1384,7 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
             }
             (validators, known_edges)
         };
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, self.auth);
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, self.auth);
         #[allow(unused_mut)]
         let mut source = CrawlSource::new(fetcher)
             .validators(validators)
@@ -1594,7 +1594,7 @@ impl<'a, E: Embedder> GithubUpdateBuilder<'a, E> {
             }
             _ => GithubAuth::new(self.token),
         };
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, auth);
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, auth);
         let mut source = GitHubSource::new(fetcher, self.spec)
             .max_bytes(self.max_bytes)
             .concurrency(self.concurrency)
@@ -1762,7 +1762,7 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
     /// # Errors
     /// Propagates extract/embed failures; per-link fetch failures are counted.
     pub async fn run(self) -> Result<RefreshReport> {
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, self.auth);
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, self.auth);
         self.index
             .refresh_inner(&fetcher, self.opts, self.policy)
             .await

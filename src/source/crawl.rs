@@ -98,14 +98,7 @@ impl CrawlScope {
     }
 }
 
-/// Whether `host` equals `base` or is a subdomain of it (`a.b.dev` under `b.dev`).
-/// Allocation-free.
-fn host_under(host: &str, base: &str) -> bool {
-    host == base
-        || (host.len() > base.len()
-            && host.ends_with(base)
-            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
-}
+use crate::auth::host_in_scope as host_under;
 
 /// Crawl configuration. Every field is honored; see [`CrawlSource`] builder methods.
 #[derive(Clone, Debug)]

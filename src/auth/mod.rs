@@ -27,6 +27,17 @@ pub use static_token::StaticTokenAuth;
 use crate::error::Result;
 use crate::resource::Resource;
 use std::borrow::Cow;
+
+/// Whether `host` equals `base` or is a subdomain of it (`a.b.dev` under
+/// `b.dev`, never `evilb.dev`). Allocation-free. The one definition of "the
+/// same site" shared by credential scoping and crawl scoping.
+#[must_use]
+pub(crate) fn host_in_scope(host: &str, base: &str) -> bool {
+    host == base
+        || (host.len() > base.len()
+            && host.ends_with(base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+}
 use std::future::Future;
 use std::pin::Pin;
 

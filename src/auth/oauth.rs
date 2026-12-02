@@ -53,6 +53,8 @@ pub struct OAuthRefreshAuth<R: TokenSource> {
     inflight: futures::lock::Mutex<()>,
     buffer: Duration,
     source: R,
+    /// When set, the token is only sent to this host or its subdomains.
+    scope_host: Option<compact_str::CompactString>,
 }
 
 impl<R: TokenSource> OAuthRefreshAuth<R> {
@@ -71,7 +73,17 @@ impl<R: TokenSource> OAuthRefreshAuth<R> {
             inflight: futures::lock::Mutex::new(()),
             buffer,
             source,
+            scope_host: None,
         }
+    }
+
+    /// Confine the token to `host` and its subdomains. Unscoped, it is sent
+    /// with every request the fetcher makes -- including to a foreign host a
+    /// crawled page merely links to.
+    #[must_use]
+    pub fn scoped_to(mut self, host: impl Into<compact_str::CompactString>) -> Self {
+        self.scope_host = Some(host.into());
+        self
     }
 }
 
@@ -85,7 +97,16 @@ impl<R: TokenSource> AuthProvider for OAuthRefreshAuth<R> {
     where
         Self: 'a;
 
-    fn credential(&self, _resource: &Resource) -> Credential<'_> {
+    fn credential(&self, resource: &Resource) -> Credential<'_> {
+        if let Some(scope) = &self.scope_host {
+            let in_scope = resource
+                .url
+                .host_str()
+                .is_some_and(|h| crate::auth::host_in_scope(h, scope));
+            if !in_scope {
+                return Credential::Anonymous;
+            }
+        }
         // Lock-free read; the token is cloned out (small) since it lives behind an
         // ArcSwap guard that cannot be borrowed past this call.
         let token = self.token.load();
@@ -171,5 +192,32 @@ mod tests {
         );
         auth.refresh().await.unwrap();
         assert!(auth.needs_refresh(), "zero-ttl token is immediately stale");
+    }
+
+    #[tokio::test]
+    async fn a_scoped_token_is_withheld_off_host() {
+        let auth = OAuthRefreshAuth::new(MockSource {
+            calls: AtomicUsize::new(0),
+            ttl: Duration::from_secs(3600),
+        })
+        .scoped_to("x.dev");
+        auth.refresh().await.unwrap();
+        let at = |u: &str| Resource::new(Url::parse(u).unwrap());
+        assert!(matches!(
+            auth.credential(&at("https://x.dev/a")),
+            Credential::Bearer(_)
+        ));
+        assert!(matches!(
+            auth.credential(&at("https://docs.x.dev/a")),
+            Credential::Bearer(_)
+        ));
+        assert!(matches!(
+            auth.credential(&at("https://evilx.dev/a")),
+            Credential::Anonymous
+        ));
+        assert!(matches!(
+            auth.credential(&at("https://y.dev/a")),
+            Credential::Anonymous
+        ));
     }
 }

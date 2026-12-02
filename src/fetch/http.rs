@@ -15,7 +15,7 @@ use crate::resource::{Resource, ResourceKind};
 use bytes::BytesMut;
 use compact_str::CompactString;
 use futures::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, USER_AGENT};
 use std::time::{Duration, Instant};
 
 /// Default User-Agent sent with crawl requests.
@@ -24,7 +24,7 @@ pub(crate) const DEFAULT_UA: &str = concat!("link-r/", env!("CARGO_PKG_VERSION")
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Whole-request timeout (headers + body) for the default client.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum redirects the default client follows before erroring.
+/// Maximum redirects followed for one fetch before erroring.
 const MAX_REDIRECTS: usize = 5;
 
 /// An HTTP(S) fetcher over `reqwest` + rustls.
@@ -33,17 +33,22 @@ pub struct HttpFetcher<A: AuthProvider> {
     client: reqwest::Client,
     auth: A,
     user_agent: CompactString,
+    /// Whether this fetcher follows redirects itself (the default client does
+    /// not). A caller-provided client keeps its own redirect policy.
+    follow_redirects: bool,
 }
 
-/// The client [`HttpFetcher::new`] builds: rustls, a bounded redirect policy,
-/// connect/request timeouts. Built once per facade index and reused (its
-/// connection pool and TLS configuration with it) across runs.
+/// The client [`HttpFetcher::new`] builds: rustls, connect/request timeouts,
+/// and **no** redirect following -- the fetcher follows redirects itself so it
+/// can decide, hop by hop, whether a credential may be sent (see
+/// [`HttpFetcher`]). Built once per facade index and reused (its connection
+/// pool and TLS configuration with it) across runs.
 pub(crate) fn default_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(DEFAULT_UA)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| Error::backend("reqwest", e.to_string()))
 }
@@ -56,20 +61,36 @@ impl<A: AuthProvider> HttpFetcher<A> {
     /// Returns [`Error::Backend`] if the HTTP client cannot be constructed.
     pub fn new(auth: A) -> Result<Self> {
         let client = default_client()?;
-        Ok(Self {
+        Ok(Self::with_default_client(client, auth))
+    }
+
+    /// Build over a client from [`default_client`] (one that follows no
+    /// redirects), so this fetcher follows them under its own credential rule.
+    #[must_use]
+    pub(crate) fn with_default_client(client: reqwest::Client, auth: A) -> Self {
+        Self {
             client,
             auth,
             user_agent: CompactString::from(DEFAULT_UA),
-        })
+            follow_redirects: true,
+        }
     }
 
     /// Build with a caller-provided client (e.g. custom timeouts/proxy).
+    ///
+    /// The client's own redirect policy applies, and with it the client's own
+    /// handling of credentials across a redirect: `reqwest` drops
+    /// `Authorization` when the host changes but forwards a custom header
+    /// credential unchanged. Scope such a credential to its host
+    /// ([`crate::StaticTokenAuth::header_scoped`]) or build the client with
+    /// `redirect(Policy::none())`.
     #[must_use]
     pub fn with_client(client: reqwest::Client, auth: A) -> Self {
         Self {
             client,
             auth,
             user_agent: CompactString::from(DEFAULT_UA),
+            follow_redirects: false,
         }
     }
 
@@ -79,6 +100,24 @@ impl<A: AuthProvider> HttpFetcher<A> {
         self.user_agent = ua.into();
         self
     }
+}
+
+/// Whether two URLs share scheme-default port and host: the test `reqwest`
+/// applies before forwarding `Authorization` across a redirect, applied here
+/// to every kind of credential.
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Where a redirect response points, if it is one this fetcher follows: a
+/// `301`/`302`/`303`/`307`/`308` whose `Location` resolves to an `http(s)` URL.
+fn redirect_target(resp: &reqwest::Response) -> Option<url::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp.headers().get(LOCATION)?.to_str().ok()?;
+    let next = resp.url().join(location).ok()?;
+    matches!(next.scheme(), "http" | "https").then_some(next)
 }
 
 fn map_reqwest(e: &reqwest::Error, started: Instant) -> Error {
@@ -165,22 +204,47 @@ impl<A: AuthProvider> Fetcher for HttpFetcher<A> {
             }
 
             let ua = opts.user_agent.unwrap_or(self.user_agent.as_str());
-            let mut req = self.client.get(resource.url.clone()).header(USER_AGENT, ua);
-
-            match self.auth.credential(resource) {
-                Credential::Bearer(token) => {
-                    req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+            // Redirects are followed here, not by the client, so that every
+            // hop is a fresh decision about the credential: it is sent only
+            // while the request stays on the origin it was issued for, and
+            // only if the provider grants one for that hop's URL. Nothing in
+            // HTTP marks a custom header as a credential, so a client that
+            // follows redirects itself forwards one to wherever a page points.
+            let mut hop: Option<Resource> = None;
+            let mut hops = 0;
+            let resp = loop {
+                let target = hop.as_ref().unwrap_or(resource);
+                let mut req = self.client.get(target.url.clone()).header(USER_AGENT, ua);
+                if same_origin(&target.url, &resource.url) {
+                    match self.auth.credential(target) {
+                        Credential::Bearer(token) => {
+                            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+                        }
+                        Credential::Header { name, value } => {
+                            req = req.header(name, value.as_ref());
+                        }
+                        Credential::Anonymous | Credential::Presigned => {}
+                    }
                 }
-                Credential::Header { name, value } => {
-                    req = req.header(name, value.as_ref());
+                if let Some(etag) = opts.if_none_match {
+                    req = req.header(IF_NONE_MATCH, etag);
                 }
-                Credential::Anonymous | Credential::Presigned => {}
-            }
-            if let Some(etag) = opts.if_none_match {
-                req = req.header(IF_NONE_MATCH, etag);
-            }
-
-            let resp = req.send().await.map_err(|e| map_reqwest(&e, started))?;
+                let resp = req.send().await.map_err(|e| map_reqwest(&e, started))?;
+                if !self.follow_redirects {
+                    break resp;
+                }
+                let Some(next) = redirect_target(&resp) else {
+                    break resp;
+                };
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(Error::http(
+                        resp.status().as_u16(),
+                        format!("more than {MAX_REDIRECTS} redirects from {}", resource.url),
+                    ));
+                }
+                hop = Some(Resource::new(next));
+            };
             let status = resp.status().as_u16();
             match status {
                 304 => return Err(Error::not_modified(resource.url.as_str())),
@@ -191,6 +255,15 @@ impl<A: AuthProvider> Fetcher for HttpFetcher<A> {
                 // as a generic `Http` error that nothing matched.
                 404 => return Err(Error::not_found(resource.url.as_str())),
                 429 => return Err(rate_limited(&resp)),
+                // A redirect this fetcher would not follow (no usable
+                // `Location`, or one that leaves http/https) is a failure,
+                // not a page with an empty body.
+                s if self.follow_redirects && (300..400).contains(&s) => {
+                    return Err(Error::http(
+                        s,
+                        format!("unfollowable redirect from {}", resource.url),
+                    ));
+                }
                 s if s >= 400 => {
                     return Err(Error::http(s, resource.url.as_str()));
                 }
