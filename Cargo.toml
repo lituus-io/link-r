@@ -76,7 +76,7 @@ smallvec = { version = "1.13", features = ["union", "const_generics"] }
 compact_str = "0.8"
 thiserror = "1.0"
 futures = "0.3"
-url = "2.5"
+url = "2.5.9"
 zstd = "0.13"
 secrecy = "0.10"
 roaring = "0.10"
