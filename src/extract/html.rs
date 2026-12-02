@@ -3,77 +3,202 @@
 //
 //! HTML extraction: title, visible text, and outbound links.
 //!
-//! Pulls the `<title>` (falling back to the first `<h1>`), the text of
-//! content-bearing elements (skipping `<script>`/`<style>`), and every `<a href>`
-//! the crawler will resolve and follow. One parse serves both indexing and crawl
-//! discovery.
+//! Pulls the `<title>` (falling back to the first `<h1>`), every visible text
+//! node (skipping `<script>`, `<style>`, `<noscript>` and `<template>`), and
+//! every `<a href>` the crawler will resolve and follow. One parse and one walk
+//! of it serve indexing; link discovery is a byte scan that needs no parse.
 
 use crate::error::Result;
 use crate::extract::{distill, Descriptor};
 use crate::resource::Resource;
 use compact_str::CompactString;
 use memchr::{memchr, memmem};
-use scraper::{Html, Selector};
+use scraper::{Html, Node};
 use smallvec::SmallVec;
 
+/// Most section headings kept per page.
+const MAX_HEADINGS: usize = 8;
+
+/// What one walk of the parsed tree collects.
+#[derive(Default)]
+struct Walk {
+    title: Option<String>,
+    first_h1: Option<String>,
+    lang: Option<CompactString>,
+    headings: SmallVec<[CompactString; MAX_HEADINGS]>,
+    heading_levels: SmallVec<[u8; MAX_HEADINGS]>,
+    body: String,
+    /// Depth inside elements whose text is never content.
+    hidden: u32,
+    /// Depth inside `<head>` (only `<title>` is read there).
+    head: u32,
+    /// The `<title>` being read, if the walk is inside the first one.
+    in_title: Option<String>,
+    /// The heading being read: its level and text so far.
+    in_heading: Option<(u8, String)>,
+    seen_h1: bool,
+}
+
+/// Elements whose text is not page content.
+fn is_hidden(name: &str) -> bool {
+    matches!(name, "script" | "style" | "noscript" | "template")
+}
+
+fn heading_level(name: &str) -> Option<u8> {
+    match name {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        _ => None,
+    }
+}
+
+impl Walk {
+    fn open(&mut self, name: &str, lang: Option<&str>) {
+        if is_hidden(name) {
+            self.hidden += 1;
+            return;
+        }
+        match name {
+            "head" => self.head += 1,
+            "html" if self.lang.is_none() => {
+                // BCP-47 primary subtag of the root `lang` attribute.
+                self.lang = lang
+                    .map(|l| CompactString::from(l.split(['-', '_']).next().unwrap_or(l).trim()))
+                    .filter(|l| !l.is_empty());
+            }
+            "title" if self.title.is_none() && self.in_title.is_none() => {
+                self.in_title = Some(String::new());
+            }
+            _ => {
+                if let Some(level) = heading_level(name) {
+                    if self.in_heading.is_none() {
+                        self.in_heading = Some((level, String::new()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, name: &str) {
+        if is_hidden(name) {
+            self.hidden = self.hidden.saturating_sub(1);
+            return;
+        }
+        match name {
+            "head" => self.head = self.head.saturating_sub(1),
+            "title" => {
+                if let Some(t) = self.in_title.take() {
+                    self.title = Some(t);
+                }
+            }
+            _ => {
+                let Some(level) = heading_level(name) else {
+                    return;
+                };
+                // Only the heading that opened the capture closes it (a
+                // heading nested in another is part of the outer one's text).
+                if self.in_heading.as_ref().is_some_and(|(l, _)| *l == level) {
+                    let (_, text) = self.in_heading.take().expect("checked above");
+                    let text = text.trim();
+                    if level == 1 && !self.seen_h1 {
+                        self.seen_h1 = true;
+                        self.first_h1 = Some(text.to_owned());
+                    }
+                    if !text.is_empty() && self.headings.len() < MAX_HEADINGS {
+                        self.headings.push(CompactString::from(text));
+                        self.heading_levels.push(level);
+                    }
+                }
+            }
+        }
+    }
+
+    fn text(&mut self, chunk: &str) {
+        if self.hidden > 0 {
+            return;
+        }
+        if let Some(title) = self.in_title.as_mut() {
+            title.push_str(chunk);
+            return;
+        }
+        if self.head > 0 {
+            return;
+        }
+        if let Some((_, heading)) = self.in_heading.as_mut() {
+            heading.push_str(chunk);
+        }
+        let chunk = chunk.trim();
+        if !chunk.is_empty() {
+            self.body.push_str(chunk);
+            self.body.push(' ');
+        }
+    }
+}
+
 /// Extract a descriptor (and outbound links) from an HTML document.
+///
+/// One walk of the parsed tree collects the title, language, headings and
+/// visible text. Every text node is read exactly once, wherever it sits, so
+/// text in a `<div>`, `<span>`, `<pre>` or `<code>` is indexed and a link
+/// inside a paragraph is not counted twice; `<script>`, `<style>`,
+/// `<noscript>` and `<template>` content is never read.
 pub fn extract(resource: &Resource, bytes: &[u8]) -> Result<Descriptor> {
     let text = String::from_utf8_lossy(bytes);
     let doc = Html::parse_document(&text);
 
-    let title = select_one_text(&doc, "title")
-        .or_else(|| select_one_text(&doc, "h1"))
-        .map(|t| CompactString::from(t.trim()));
-
-    // Language from the root `<html lang="…">` attribute (BCP-47 primary subtag).
-    let lang = doc
-        .select(&parse_selector("html"))
-        .next()
-        .and_then(|el| el.value().attr("lang"))
-        .map(|l| CompactString::from(l.split(['-', '_']).next().unwrap_or(l).trim()))
-        .filter(|l| !l.is_empty());
-
-    // Section headings (H1–H3) — high-signal for retrieval, with depths.
-    let mut headings: SmallVec<[CompactString; 8]> = SmallVec::new();
-    let mut heading_levels: SmallVec<[u8; 8]> = SmallVec::new();
-    for el in doc.select(&parse_selector("h1,h2,h3")) {
-        let text: String = el.text().collect();
-        let text = text.trim();
-        if !text.is_empty() {
-            let level = match el.value().name() {
-                "h1" => 1,
-                "h2" => 2,
-                _ => 3,
-            };
-            headings.push(CompactString::from(text));
-            heading_levels.push(level);
-            if headings.len() >= 8 {
+    // An explicit walk rather than recursion: document depth is the page
+    // author's choice, not ours.
+    let mut walk = Walk::default();
+    let root = doc.tree.root();
+    let mut node = root;
+    'walk: loop {
+        match node.value() {
+            Node::Element(el) => walk.open(el.name(), el.attr("lang")),
+            Node::Text(t) => walk.text(t),
+            _ => {}
+        }
+        if let Some(child) = node.first_child() {
+            node = child;
+            continue;
+        }
+        loop {
+            if let Node::Element(el) = node.value() {
+                walk.close(el.name());
+            }
+            if node.id() == root.id() {
+                break 'walk;
+            }
+            if let Some(sibling) = node.next_sibling() {
+                node = sibling;
                 break;
             }
-        }
-    }
-
-    // Visible text from content-bearing elements (script/style are excluded by
-    // not selecting them).
-    let content =
-        parse_selector("p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote,dd,dt,caption,figcaption,a");
-    let mut body = String::new();
-    for el in doc.select(&content) {
-        for chunk in el.text() {
-            let chunk = chunk.trim();
-            if !chunk.is_empty() {
-                body.push_str(chunk);
-                body.push(' ');
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => break 'walk,
             }
         }
     }
+
+    let nonempty = |s: Option<String>| {
+        s.map(|s| CompactString::from(s.trim()))
+            .filter(|s| !s.is_empty())
+    };
+    let title = nonempty(walk.title).or_else(|| nonempty(walk.first_h1));
 
     // Outbound links share the fast byte scanner used by the crawl-discovery pass
     // (one implementation, no duplicated anchor walk).
     let links = extract_links(bytes);
 
-    let mut d = distill(resource, title, &headings, &body, links, lang);
-    d.heading_levels = heading_levels;
+    let mut d = distill(
+        resource,
+        title,
+        &walk.headings,
+        &walk.body,
+        links,
+        walk.lang,
+    );
+    d.heading_levels = walk.heading_levels;
     Ok(d)
 }
 
@@ -312,20 +437,6 @@ fn decode_entity(ent: &str) -> Option<char> {
     }
 }
 
-fn parse_selector(s: &str) -> Selector {
-    // The selector strings here are compile-time constants known to be valid.
-    Selector::parse(s).expect("static CSS selector must be valid")
-}
-
-fn select_one_text(doc: &Html, selector: &str) -> Option<String> {
-    let sel = parse_selector(selector);
-    doc.select(&sel)
-        .next()
-        .map(|e| e.text().collect::<String>())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +549,100 @@ mod tests {
         ] {
             let _ = extract_links(cut); // must not panic
         }
+    }
+
+    fn count(d: &Descriptor, term: &str) -> usize {
+        d.bm25_terms.iter().filter(|t| *t == term).count()
+    }
+
+    /// Text inside a link inside a paragraph was selected twice (once as the
+    /// paragraph's, once as the anchor's), doubling its term frequency.
+    #[test]
+    fn nested_text_is_counted_once() {
+        let html = r#"<html><body><p>read the <a href="/g">quickstart</a> first</p>
+            <ul><li><a href="/x">quickstart</a></li></ul>
+            <table><tr><td><p>cell <a href="/y">anchor</a></p></td></tr></table></body></html>"#;
+        let d = extract(&resource("https://x.dev/a"), html.as_bytes()).unwrap();
+        assert_eq!(count(&d, "quickstart"), 2, "{:?}", d.bm25_terms);
+        assert_eq!(count(&d, "anchor"), 1);
+        assert_eq!(count(&d, "cell"), 1);
+        assert_eq!(count(&d, "read"), 1);
+    }
+
+    /// Text outside the handful of elements that used to be selected was
+    /// dropped: a page laid out in `<div>`s, or its code samples, indexed empty.
+    #[test]
+    fn text_in_any_visible_element_is_indexed() {
+        let html = "<html><body><div>divtext <span>spantext</span></div>
+            <pre><code>kubectl apply manifest</code></pre>
+            <section><article>articletext</article></section>
+            baretext</body></html>";
+        let d = extract(&resource("https://x.dev/a"), html.as_bytes()).unwrap();
+        for term in [
+            "divtext",
+            "spantext",
+            "kubectl",
+            "manifest",
+            "articletext",
+            "baretext",
+        ] {
+            assert_eq!(count(&d, term), 1, "{term}: {:?}", d.bm25_terms);
+        }
+    }
+
+    #[test]
+    fn hidden_elements_and_head_metadata_are_not_content() {
+        let html = r#"<html><head><title>Real Title</title>
+            <style>.hiddenstyle{}</style><script>var hiddenscript;</script></head>
+            <body><noscript>hiddennoscript</noscript><template><p>hiddentemplate</p></template>
+            <p>visible</p><script type="application/json">{"hiddenjson":1}</script></body></html>"#;
+        let d = extract(&resource("https://x.dev/a"), html.as_bytes()).unwrap();
+        for term in [
+            "hiddenstyle",
+            "hiddenscript",
+            "hiddennoscript",
+            "hiddentemplate",
+            "hiddenjson",
+        ] {
+            assert_eq!(count(&d, term), 0, "{term}");
+        }
+        assert_eq!(count(&d, "visible"), 1);
+        // The title is the title, counted as such and not again as body text.
+        assert_eq!(d.title.as_deref(), Some("Real Title"));
+        assert_eq!(count(&d, "real"), 1);
+    }
+
+    #[test]
+    fn headings_keep_their_levels_order_and_cap() {
+        use std::fmt::Write as _;
+        let mut html = String::from("<html><body>");
+        for i in 0..12 {
+            let level = i % 3 + 1;
+            let _ = write!(
+                html,
+                "<h{level}>Heading <em>number{i}</em></h{level}><h4>minor{i}</h4>"
+            );
+        }
+        html.push_str("<h2>   </h2></body></html>");
+        let d = extract(&resource("https://x.dev/a"), html.as_bytes()).unwrap();
+        assert_eq!(d.headings.len(), 8);
+        assert_eq!(d.headings[0], "Heading number0");
+        assert_eq!(d.headings[7], "Heading number7");
+        assert_eq!(d.heading_levels.as_slice(), &[1, 2, 3, 1, 2, 3, 1, 2]);
+        // No <title>: the first <h1> stands in.
+        assert_eq!(d.title.as_deref(), Some("Heading number0"));
+    }
+
+    /// The walk is iterative: nesting depth is the page's choice.
+    #[test]
+    fn deeply_nested_markup_does_not_overflow_the_stack() {
+        let depth = 20_000;
+        let html = format!(
+            "{}deepword{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        let d = extract(&resource("https://x.dev/a"), html.as_bytes()).unwrap();
+        assert_eq!(count(&d, "deepword"), 1);
     }
 }

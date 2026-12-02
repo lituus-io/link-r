@@ -153,6 +153,12 @@ fn bench_kernels(c: &mut Criterion) {
     group.bench_function("extract_links", |b| {
         b.iter(|| black_box(extract_links(&page)));
     });
+    // The full extraction of the same page: parse, title, headings, visible
+    // text, tokens and keywords -- the per-page cost of an ingest.
+    let page_resource = Resource::new(Url::parse("https://bench.dev/docs/page").unwrap());
+    group.bench_function("extract_html", |b| {
+        b.iter(|| black_box(link_r::extract::html::extract(&page_resource, &page).unwrap()));
+    });
     let rss = rss_kib();
     let start = Instant::now();
     for _ in 0..1000 {
