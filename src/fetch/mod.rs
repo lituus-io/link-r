@@ -66,11 +66,13 @@ pub struct FetchOptions<'a> {
 /// tag. The GitHub source stores `git:<sha>` so the two can never be confused:
 /// a blob SHA is matched against a tree listing and is meaningless as an
 /// `If-None-Match`, and an HTTP `ETag` says nothing about a blob.
+#[cfg(any(feature = "crawl", feature = "github", test))]
 pub(crate) const GIT_VALIDATOR_PREFIX: &str = "git:";
 
 /// Whether a stored validator is a git blob SHA: the `git:` form, or the bare
 /// SHA that versions before 0.4.6 stored (40 or 64 hex digits, unquoted --
 /// which no HTTP entity tag is).
+#[cfg(any(feature = "crawl", test))]
 #[must_use]
 pub(crate) fn is_git_validator(validator: &str) -> bool {
     validator.starts_with(GIT_VALIDATOR_PREFIX)
