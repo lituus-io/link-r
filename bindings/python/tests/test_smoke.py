@@ -109,3 +109,85 @@ def test_refresh_pin_and_filtered_search():
             assert isinstance(report.total, int)
         finally:
             httpd.shutdown()
+
+
+class _Scripted(http.server.BaseHTTPRequestHandler):
+    """Answers each path with the (status, body) the test put in `routes`."""
+
+    routes: dict = {}
+
+    def do_GET(self):  # noqa: N802 (http.server's naming)
+        status, body = self.routes.get(self.path, (404, ""))
+        payload = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):  # keep test output quiet
+        pass
+
+
+def _serve_scripted(routes: dict):
+    handler = type("Handler", (_Scripted,), {"routes": routes})
+    httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, httpd.server_address[1]
+
+
+def _page(title: str, links=()) -> str:
+    anchors = "".join(f'<a href="{href}">{href}</a>' for href in links)
+    return f"<html><head><title>{title}</title></head><body><p>{title} words</p>{anchors}</body></html>"
+
+
+def test_refresh_evicts_gone_pages_and_keeps_refused_ones():
+    routes = {
+        "/kb": (200, _page("root", ["/kb/a", "/kb/b"])),
+        "/kb/a": (200, _page("alpha")),
+        "/kb/b": (200, _page("bravo")),
+    }
+    httpd, port = _serve_scripted(routes)
+    try:
+        idx = link_r.LinkIndex.in_memory()
+        assert idx.update(f"http://127.0.0.1:{port}/kb", depth=1).added == 3
+
+        # A lapsed token looks like this: it must not empty the index.
+        routes["/kb/a"] = (403, "")
+        routes["/kb/b"] = (401, "")
+        report = idx.refresh(ttl_secs=0)
+        assert (report.removed, report.failed) == (0, 2), report
+        assert len(idx) == 3
+
+        # Gone is gone.
+        routes["/kb/b"] = (404, "")
+        report = idx.refresh(ttl_secs=0)
+        assert (report.removed, report.failed) == (1, 1), report
+        assert len(idx) == 2
+
+        # Refused pages go only when asked.
+        report = idx.refresh(ttl_secs=0, evict_forbidden=True)
+        assert report.removed == 1, report
+        assert len(idx) == 1
+    finally:
+        httpd.shutdown()
+
+
+def test_a_long_non_ascii_first_line_in_plain_text_is_indexed():
+    # 119 ASCII bytes then a two-byte character: the title cut used to land
+    # inside it and panic the extractor.
+    line = "a" * 119 + "é tail of the line"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "notes.txt").write_text(line + "\nplain body about zebras\n", encoding="utf-8")
+        (root / "index.html").write_text(_page("home", ["notes.txt"]))
+        httpd, port = _serve(tmp)
+        try:
+            idx = link_r.LinkIndex.in_memory()
+            report = idx.update(f"http://127.0.0.1:{port}/", depth=1)
+            assert report.added == 2, report
+            hits = idx.search("zebras", k=3)
+            assert any(h.url.endswith("notes.txt") for h in hits), [h.url for h in hits]
+        finally:
+            httpd.shutdown()

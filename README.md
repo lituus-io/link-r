@@ -22,8 +22,16 @@ the index (canonical-URL keyed), so re-crawling never duplicates a link.
 
 It functions as an **accumulating knowledge base with a TTL**: `update` discovers
 new links, `refresh` re-validates known ones after a staleness window (unchanged →
-touched, changed → re-embedded, dead → evicted), and `pin` retains chosen links
+touched, changed → re-embedded, gone → evicted), and `pin` retains chosen links
 forever — so knowledge accumulates without growing endlessly.
+
+What counts as gone is deliberate. A `404` or `410` evicts the link. A `401` or
+`403` does not: it is counted as failed and the link is kept, because a refusal
+usually means a token lapsed or a host is rate limiting, and evicting on it would
+let one expired credential empty a private knowledge base
+(`refresh().evict_forbidden(true)` opts in). A re-crawl that finds a page
+unchanged counts as a check, so `max_age` only removes what nothing has confirmed
+for that long. A GitHub sync removes files deleted upstream.
 
 No server, no sidecar database — the index is a single mmap-able file. A freshly
 opened index searches **directly against the mapped file** (zero-copy, no rebuild).
@@ -138,12 +146,14 @@ The `Embedder` trait is pluggable; bring your own.
   searching a persisted index never rebuilds it.
 - **Concurrent crawl**: bounded-concurrency BFS (`FuturesUnordered`, no task
   spawning — executor-agnostic) with global request-start pacing, bounded retry +
-  backoff, streaming body caps + timeouts, an explicit redirect policy (credentials
-  stripped cross-host), and an allocation-lean byte-scanner for link discovery.
+  backoff, streaming body caps + timeouts, redirects followed by the fetcher itself
+  (at most five, with no credential of any kind sent once a hop leaves the origin
+  it was issued for), and an allocation-lean byte-scanner for link discovery.
   Optional `robots.txt` honoring.
 - **Static dispatch**: async traits use GATs (no `Box<dyn Future>`); one documented
   `Box<dyn>` escape hatch exists only for runtime-selected auth. Lifetimes over Arc.
-- **`#![deny(unsafe_code)]`** everywhere except a single audited `index::mmap` island.
+- **`#![forbid(unsafe_code)]`** throughout: the one audited `unsafe` island (the
+  mmap and its `&[f32]` view) lives in graph-r, not here.
 - **Hybrid retrieval**: brute-force SIMD-friendly cosine + BM25, fused via
   Reciprocal Rank Fusion, with metadata prefilters (tags, path, kind, freshness
   ranges) and an optional one-hop knowledge-graph boost. Optional `quant` tier adds
@@ -152,8 +162,13 @@ The `Embedder` trait is pluggable; bring your own.
   keyed edges. `related(url)` follows outbound targets + co-cited siblings; edges
   live and die with their node (path TTL = node TTL), and dangling edges heal as
   the corpus accumulates.
-- **Security**: bearer tokens are host-scoped by default; URL userinfo is dropped
-  before persistence; single-flight OAuth refresh under concurrency.
+- **Security**: bearer, custom-header and OAuth credentials can each be scoped to
+  a host; URL userinfo is dropped before persistence (from the canonical URL and
+  from the as-fetched one); single-flight OAuth refresh under concurrency.
+- **Canonical identity, faithful requests**: a link is keyed and shown by its
+  canonical URL (no trailing slash, sorted query), and refreshed under the URL it
+  was actually fetched as, so a page living at `/docs/` is never asked for at
+  `/docs`.
 - **Parallelism** (`parallel`): rayon-parallel BM25 counting, row normalization,
   and quantization — all byte-reproducible with the feature on or off.
 

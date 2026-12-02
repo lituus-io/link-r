@@ -30,7 +30,9 @@ idx.save()
 for hit in idx.search("how does auth work", k=10):
     print(f"{hit.score:.3f}  {hit.url}")
 
-# Keep the knowledge base fresh: 304s are free, dead links are evicted.
+# Keep the knowledge base fresh: 304s are free, links that are gone (404/410)
+# are evicted. A refused link (401/403) is kept and counted as failed, since
+# that usually means a lapsed token; evict_forbidden=True evicts those too.
 idx.refresh(ttl_secs=86_400)
 ```
 
@@ -43,8 +45,10 @@ idx.refresh(ttl_secs=86_400)
 - **Conditional everything.** Stored `ETag`s become `If-None-Match`; an
   unchanged page answers `304` and transfers no body, and previously indexed
   links keep the crawl frontier alive through it.
-- **Credential-safe.** Tokens are host-scoped, stripped on cross-host
-  redirects, never rendered in debug output; URL userinfo is never persisted.
+- **Credential-safe.** Tokens are never sent past a cross-origin redirect and
+  never rendered in debug output; URL userinfo is never persisted. Pass
+  `token_host` with `token`: without it the token goes to every host the
+  crawl or refresh touches.
 - **Thread-safe.** Blocking calls detach from the interpreter; driving the
   index through `asyncio.to_thread` is the intended pattern. One `abi3` wheel
   per platform (Python ≥ 3.12).
