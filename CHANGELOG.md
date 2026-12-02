@@ -4,6 +4,120 @@ All notable changes to link-r are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.6
+
+Fixes for four defects reproduced against 0.4.5, the hardening around them,
+and one dependency advisory. Additive: no public item is removed or changed.
+The format stays version 2, and every existing index reads, saves and
+re-serializes byte for byte.
+
+### Behaviour changes to know about
+
+- **Refresh evicts what is gone and keeps what is refused.** Over real HTTP
+  the retention policy was inverted: a `404` arrived as a generic `Http` error
+  the eviction path did not match, so dead pages were kept forever, while `401`
+  and `403` were evicted, so a lapsed token or a 403-shaped rate limit emptied
+  a private index. Now `404` and `410` evict; `401` and `403` are counted in
+  `failed` and the page is kept. `RefreshBuilder::evict_forbidden(true)`
+  (Python: `refresh(evict_forbidden=True)`) evicts those as well.
+- **`HttpFetcher` reports a `404` as `Error::NotFound`**, not
+  `Error::Http { status: 404 }`. A caller matching on the latter must match
+  the former.
+- **A re-crawl counts as a check.** `update`, `update_github` and
+  `KnowledgeBase::sync_crawl` now advance a page's fetch time when they find
+  it unchanged (same body, or a `304`), and store the validator they
+  received. They did neither, so `refresh().max_age(..)` evicted pages
+  confirmed live moments earlier. One consequence: a re-crawl that changes no
+  content still changes the image (its timestamps), so `Remote::publish`
+  uploads a new generation after it.
+- **GitHub syncs remove files deleted upstream.** `update_github` removes
+  unpinned documents under the synced spec that the tree no longer lists, and
+  reports each as `PageChange::Removed` (which `bridge` tombstones). The
+  listing that decides this ignores the depth, size and extension filters, so
+  narrowing a sync deletes nothing; a truncated or failed listing deletes
+  nothing.
+- **Redirects.** `HttpFetcher` follows redirects itself, at most five, and
+  sends no credential of any kind once a hop leaves the origin the request
+  was issued for. `reqwest` strips only `Authorization`; a custom header
+  credential (`StaticTokenAuth::header`) used to be forwarded to wherever a
+  page pointed. A redirect that cannot be followed is an error rather than an
+  empty page. `HttpFetcher::with_client` keeps the caller's client and that
+  client's redirect policy.
+- **HTML extraction reads every visible text node once.** Text in `<div>`,
+  `<span>`, `<pre>`, `<code>` and the like was dropped; text in a link inside
+  a paragraph, list item or table cell was counted twice. `<noscript>` and
+  `<template>` content is no longer indexed. Term lists, and so rankings, of
+  re-indexed HTML pages change accordingly; stored documents are untouched
+  until their content changes.
+
+### Fixed
+
+- `extract_plain` panicked when byte 120 of a document's first line fell
+  inside a multibyte character. Titles are cut by character.
+- A checksum-valid image whose BM25 postings named a document past the table
+  loaded, then panicked at search time. `Index::from_bytes` / `open` refuse it
+  (`BM25 posting names a document past doc_count`, `BM25 doc-count
+  mismatch`), and reading hits no longer indexes unchecked.
+- Refresh requested a page's canonical URL, which drops a trailing slash and
+  sorts the query: a page living at `/docs/` was asked for at `/docs`. The
+  URL a page was fetched under is now kept (new optional section, kind 8,
+  `format::extension::FETCH_URLS`, written only when some document's request
+  form differs, ignored by older readers; userinfo and fragment are never
+  stored) and used by refresh
+  and by the conditional re-crawl. `Index::fetch_url(key)` exposes it. For
+  an index written before this, a directory-shaped URL that answers gone is
+  retried once with its slash before it is evicted.
+- A TTL refresh between two GitHub syncs sent each blob SHA as an
+  `If-None-Match`, then stored the raw host's entity tag over it, so the next
+  sync fetched every file again. Blob SHAs are stored as `git:<sha>` (a bare
+  SHA from an older index still matches) and are never sent as entity tags.
+- `Remote::publish` deleted the previous image the moment `HEAD` moved, so a
+  replica that had read the old `HEAD` and not yet fetched its image got a
+  missing object. The previous image is kept for one more generation.
+
+### Added
+
+- `RefreshBuilder::evict_forbidden`, `LinkIndex::mark_revalidated`,
+  `Index::fetch_url`, `IndexWriter::add_extension`, `IndexFile::extension`
+  and `has_extension`, `GitHubSource::take_listed` and `GithubListing`,
+  `StaticTokenAuth::header_scoped`, `OAuthRefreshAuth::scoped_to`.
+- Fuzz targets `fuzz_index_mutate` (a valid image with section payloads and
+  header fields rewritten and the checksums sealed again: the input that
+  finds a loader accepting an incoherent index) and `fuzz_extract`
+  (arbitrary bytes through every extractor). The two index targets now
+  search, walk and rebuild every image they manage to load.
+
+### Performance
+
+- BM25 scoring accumulates into a per-document array when a query touches a
+  meaningful share of the corpus (a hash map otherwise), and both it and
+  fusion select the top `limit` instead of sorting every candidate.
+- The BM25 build appends postings in document order instead of building and
+  sorting a map per term. Same bytes out.
+- HTML extraction walks the parsed tree once instead of running five selector
+  queries over it.
+
+Old and new binaries alternated on one machine (best of four runs each;
+two untouched controls read 1.00 and 1.01):
+
+| benchmark | 0.4.5 | 0.4.6 |
+|---|---|---|
+| `kernels/bm25_score` (10k docs, 8-term query) | 1.30 ms | 203 µs |
+| `kernels/bm25_score_selective` (one rare term) | 188 ns | 164 ns |
+| `kernels/rrf_fuse` (two 100-candidate lists) | 13.2 µs | 4.7 µs |
+| `query/10000` (hybrid search end to end) | 3.78 ms | 2.32 ms |
+| `kernels/bm25_build` (10k docs) | 22.2 ms | 15.7 ms |
+| `crawl_kernels/extract_html` (8 KiB page) | 64.5 µs | 54.1 µs |
+| `build/10000` | 31.4 ms | 30.7 ms |
+
+Every fast path is checked against the implementation it replaced: scoring
+and selection reproduce the old ranking exactly, score for score, and the
+build reproduces the old bytes.
+
+### Security
+
+- `url` 2.5.9 in every lockfile, and as the manifest floor (RUSTSEC-2026-0592).
+
 ## 0.4.5
 
 - Security: every lockfile (crate, Python binding, fuzz) refreshed to

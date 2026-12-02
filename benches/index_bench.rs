@@ -209,6 +209,33 @@ fn bench_kernels(c: &mut Criterion) {
     group.bench_function("bm25_score", |b| {
         b.iter(|| black_box(bm25.score(&q_terms, None, 10)));
     });
+    // A selective query: one rare term among many documents, the common
+    // shape of an exact-name lookup.
+    let mut rare_terms = doc_terms.clone();
+    rare_terms[17].push(CompactString::from("zebra"));
+    let rare = Bm25::build(&rare_terms, DEFAULT_K1, DEFAULT_B);
+    let rare_q = [CompactString::from("zebra")];
+    group.bench_function("bm25_score_selective", |b| {
+        b.iter(|| black_box(rare.score(&rare_q, None, 10)));
+    });
+    group.bench_function("bm25_build", |b| {
+        b.iter(|| black_box(Bm25::build(&doc_terms, DEFAULT_K1, DEFAULT_B)));
+    });
+    // Fusing two 100-candidate lists that half overlap (limit 10, x10 pool).
+    let dense_ids: Vec<u32> = (0..100).collect();
+    let sparse_ids: Vec<u32> = (50..150).rev().collect();
+    group.bench_function("rrf_fuse", |b| {
+        b.iter(|| {
+            black_box(link_r::index::fuse::reciprocal_rank_fusion(
+                &[
+                    link_r::index::fuse::RankList::new(&dense_ids),
+                    link_r::index::fuse::RankList::new(&sparse_ids),
+                ],
+                60,
+                10,
+            ))
+        });
+    });
 
     // RSS expansion heuristic: rss vs build scale, least-squares slope (bps).
     let scales = [100usize, 500, 1_000, 5_000, 10_000];

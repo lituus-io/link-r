@@ -273,7 +273,7 @@ impl PyLinkIndex {
     /// re-timestamped, changed pages re-indexed, dead pages evicted. `max_age_secs`
     /// hard-evicts unpinned links older than it without fetching. Blocks, detached
     /// from the interpreter.
-    #[pyo3(signature = (ttl_secs, max_age_secs=None, evict_unreachable=true, concurrency=8, token=None, token_host=None))]
+    #[pyo3(signature = (ttl_secs, max_age_secs=None, evict_unreachable=true, concurrency=8, token=None, token_host=None, evict_forbidden=false))]
     #[allow(clippy::too_many_arguments)] // a flat keyword surface is the point for Python
     fn refresh(
         &mut self,
@@ -284,6 +284,7 @@ impl PyLinkIndex {
         concurrency: usize,
         token: Option<String>,
         token_host: Option<String>,
+        evict_forbidden: bool,
     ) -> PyResult<PyRefreshReport> {
         let report = py.detach(|| {
             self.rt.block_on(async {
@@ -292,6 +293,7 @@ impl PyLinkIndex {
                     .refresh()
                     .ttl(Duration::from_secs(ttl_secs))
                     .evict_unreachable(evict_unreachable)
+                    .evict_forbidden(evict_forbidden)
                     .concurrency(concurrency);
                 if let Some(secs) = max_age_secs {
                     refresh = refresh.max_age(Duration::from_secs(secs));

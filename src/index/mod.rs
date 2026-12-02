@@ -11,6 +11,7 @@
 
 pub mod builder;
 pub mod dense;
+pub mod fetch_url;
 pub mod format;
 pub mod fuse;
 pub mod graph;
@@ -69,6 +70,7 @@ struct Parsed {
     meta: Vec<DocMeta>,
     bm25: Bm25,
     edges: Vec<Vec<UrlKey>>,
+    fetch_urls: Vec<Option<Box<str>>>,
 }
 
 /// A queryable hybrid index.
@@ -86,6 +88,9 @@ pub struct Index {
     meta: Vec<DocMeta>,
     /// Per-document outbound edges (canonical-URL keys), parallel to `meta`.
     edges: Vec<Vec<UrlKey>>,
+    /// Per-document as-fetched URL where it differs from the canonical one,
+    /// parallel to `meta`.
+    fetch_urls: Vec<Option<Box<str>>>,
     /// Resolved link graph (out/in adjacency) for `related` and graph-boosted search.
     graph: Graph,
     by_url: HashMap<UrlKey, DocId>,
@@ -116,6 +121,7 @@ impl Index {
         meta: Vec<DocMeta>,
         dense: Vec<f32>,
         edges: Vec<Vec<UrlKey>>,
+        fetch_urls: Vec<Option<Box<str>>>,
         url_index: HashMap<UrlKey, DocId>,
     ) -> Self {
         let graph = Graph::resolve(&edges, &url_index);
@@ -127,6 +133,7 @@ impl Index {
             bm25,
             meta,
             edges,
+            fetch_urls,
             graph,
             by_url: url_index,
         }
@@ -160,6 +167,21 @@ impl Index {
     #[must_use]
     pub fn embedder_id(&self) -> u64 {
         self.embedder_id
+    }
+
+    /// The URL to request for an indexed document: the form it was last
+    /// fetched under when that differs from its canonical URL (which drops a
+    /// trailing slash and sorts the query), else the canonical URL itself.
+    /// `None` if the key is not indexed.
+    #[must_use]
+    pub fn fetch_url(&self, key: UrlKey) -> Option<&str> {
+        let id = *self.by_url.get(&key)? as usize;
+        Some(
+            self.fetch_urls
+                .get(id)
+                .and_then(Option::as_deref)
+                .unwrap_or(&self.meta[id].url),
+        )
     }
 
     /// Whether a URL (by its canonical key) is already indexed.
@@ -249,6 +271,7 @@ impl Index {
             &self.meta,
             self.dense()?,
             &self.edges,
+            &self.fetch_urls,
             &self.bm25,
         ))
     }
@@ -287,6 +310,9 @@ impl Index {
             .section(SectionKind::Bm25)?
             .ok_or_else(|| Error::format("missing BM25 section"))?;
         let bm25 = Bm25::from_bytes(&bm25_bytes)?;
+        if bm25.doc_count() as usize != doc_count {
+            return Err(Error::format("BM25 doc-count mismatch"));
+        }
 
         // The link graph is optional (flag-gated); absent ⇒ empty edges.
         let edges = if h.flags & flags::LINK_GRAPH != 0 {
@@ -302,6 +328,13 @@ impl Index {
             vec![Vec::new(); doc_count]
         };
 
+        // As-fetched URLs are optional; absent ⇒ every document is requested
+        // under its canonical URL.
+        let fetch_urls = match parsed.extension(format::extension::FETCH_URLS)? {
+            Some(bytes) => fetch_url::decode(&bytes, doc_count)?,
+            None => vec![None; doc_count],
+        };
+
         Ok(Parsed {
             dim,
             metric: Metric::from_tag(h.metric),
@@ -311,6 +344,7 @@ impl Index {
             meta,
             bm25,
             edges,
+            fetch_urls,
         })
     }
 
@@ -330,6 +364,7 @@ impl Index {
             bm25: p.bm25,
             meta: p.meta,
             edges: p.edges,
+            fetch_urls: p.fetch_urls,
             graph,
             by_url: url_index,
         }
@@ -352,6 +387,7 @@ impl Index {
             &self.meta,
             self.dense()?,
             &self.edges,
+            &self.fetch_urls,
             &self.bm25,
         );
         Ok(graph_r::fsio::write_atomic(path.as_ref(), &[&bytes])?)
@@ -382,6 +418,7 @@ impl Index {
             dense,
             doc_terms,
             self.edges,
+            self.fetch_urls,
             self.by_url,
         ))
     }
@@ -470,6 +507,7 @@ impl Index {
 /// The dense blob is stored raw (64-aligned for zero-copy mmap); the text-heavy
 /// metadata section is zstd-compressed.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // the index parts, one per section
 pub(crate) fn serialize_sections(
     dim: usize,
     metric: Metric,
@@ -477,6 +515,7 @@ pub(crate) fn serialize_sections(
     docs: &[DocMeta],
     dense: &[f32],
     edges: &[Vec<UrlKey>],
+    fetch_urls: &[Option<Box<str>>],
     bm25: &Bm25,
 ) -> Vec<u8> {
     let has_edges = edges.iter().any(|e| !e.is_empty());
@@ -517,6 +556,17 @@ pub(crate) fn serialize_sections(
             SectionKind::Edges,
             format::sflags::ZSTD,
             format::zstd_section(&graph::encode(edges), 3),
+        );
+    }
+    // Omitted when no document's request form differs (an empty section is
+    // not written), so such an index is byte-identical to one from before the
+    // section existed.
+    let fetch_bytes = fetch_url::encode(fetch_urls);
+    if !fetch_bytes.is_empty() {
+        w.add_extension(
+            format::extension::FETCH_URLS,
+            format::sflags::ZSTD,
+            format::zstd_section(&fetch_bytes, 3),
         );
     }
     w.finish()

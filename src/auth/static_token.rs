@@ -6,7 +6,7 @@
 //! The token is held in a [`SecretString`] so it is redacted in `Debug` and
 //! zeroized on drop; it is exposed only when building a request header.
 
-use crate::auth::{AuthProvider, Credential};
+use crate::auth::{host_in_scope, AuthProvider, Credential};
 use crate::error::Result;
 use crate::resource::Resource;
 use compact_str::CompactString;
@@ -64,7 +64,10 @@ impl StaticTokenAuth {
         Self::bearer(token)
     }
 
-    /// A custom header credential, e.g. `x-api-key: <token>`.
+    /// A custom header credential, e.g. `x-api-key: <token>`, sent to any host.
+    ///
+    /// Prefer [`StaticTokenAuth::header_scoped`]: nothing in HTTP marks a
+    /// custom header as a credential, so only its scope keeps it on its host.
     #[must_use]
     pub fn header(name: &'static str, token: impl Into<String>) -> Self {
         Self {
@@ -73,18 +76,24 @@ impl StaticTokenAuth {
             scope_host: None,
         }
     }
+
+    /// A custom header credential sent only to `host` and its subdomains.
+    #[must_use]
+    pub fn header_scoped(
+        name: &'static str,
+        token: impl Into<String>,
+        host: impl Into<CompactString>,
+    ) -> Self {
+        Self {
+            kind: TokenKind::Header(name),
+            token: secret(token),
+            scope_host: Some(host.into()),
+        }
+    }
 }
 
 fn secret(s: impl Into<String>) -> SecretString {
     SecretString::new(s.into().into_boxed_str())
-}
-
-/// Whether `host` equals `base` or is a subdomain of it (`a.b.dev` under `b.dev`).
-fn host_in_scope(host: &str, base: &str) -> bool {
-    host == base
-        || (host.len() > base.len()
-            && host.ends_with(base)
-            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
 }
 
 impl AuthProvider for StaticTokenAuth {
@@ -156,5 +165,33 @@ mod tests {
         assert!(matches!(auth.credential(&sub), Credential::Bearer(_)));
         assert!(matches!(auth.credential(&off), Credential::Anonymous));
         assert!(matches!(auth.credential(&lookalike), Credential::Anonymous));
+    }
+
+    #[test]
+    fn a_scoped_header_is_withheld_off_host() {
+        let auth = StaticTokenAuth::header_scoped("x-api-key", "abc", "x.dev");
+        let at = |u: &str| Resource::new(Url::parse(u).unwrap());
+        assert!(matches!(
+            auth.credential(&at("https://x.dev/a")),
+            Credential::Header {
+                name: "x-api-key",
+                ..
+            }
+        ));
+        assert!(matches!(
+            auth.credential(&at("https://api.x.dev/a")),
+            Credential::Header { .. }
+        ));
+        for foreign in [
+            "https://evilx.dev/a",
+            "https://x.dev.evil.io/a",
+            "https://y.dev/a",
+        ] {
+            assert!(
+                matches!(auth.credential(&at(foreign)), Credential::Anonymous),
+                "{foreign}"
+            );
+        }
+        assert!(!format!("{auth:?}").contains("abc"));
     }
 }

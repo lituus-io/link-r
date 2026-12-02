@@ -356,7 +356,9 @@ impl<'o, O: ObjectStore, E: Embedder + 'o> KnowledgeBase<'o, O, E> {
             let root = SourceRef::http(url)?;
             let mut report = self.links.ingest_from(&source, &root, 64, false).await?;
             report.failed = source.failed_count() as usize;
-            for u in source.take_revalidated() {
+            let revalidated = source.take_revalidated();
+            self.links.mark_revalidated(&revalidated)?;
+            for u in revalidated {
                 report.unchanged += 1;
                 report.pages.push(crate::facade::PageOutcome {
                     url: crate::canonicalize(&u),

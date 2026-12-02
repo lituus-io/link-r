@@ -3,7 +3,7 @@
 
 [package]
 name = "uu-link-r"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
@@ -76,7 +76,7 @@ smallvec = { version = "1.13", features = ["union", "const_generics"] }
 compact_str = "0.8"
 thiserror = "1.0"
 futures = "0.3"
-url = "2.5"
+url = "2.5.9"
 zstd = "0.13"
 secrecy = "0.10"
 roaring = "0.10"
@@ -129,7 +129,8 @@ name = "crawl_github_docs"
 required-features = ["crawl"]
 
 [workspace]
-# `bindings/python` (PyO3 cdylib) joins as a member in Phase 6.
+# Deliberately empty: `bindings/python` and `fuzz` are their own workspaces
+# with their own lockfiles, so neither's dependencies reach this crate's.
 members = []
 
 [profile.release]

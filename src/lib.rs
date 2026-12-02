@@ -14,8 +14,9 @@
 //!
 //! - **Zero-copy**: the on-disk index *is* the file; search runs against mapped
 //!   pages with no deserialization step.
-//! - **Static dispatch**: async traits use GATs (no `Box<dyn Future>`); runtime
-//!   variant selection uses enum-dispatch, not `dyn`.
+//! - **Static dispatch**: async traits use GATs (no `Box<dyn Future>`); the one
+//!   `dyn` is the documented escape hatch for an auth provider chosen at
+//!   runtime ([`auth::DynAuthProvider`]).
 //! - **Self-contained**: no server, no sidecar database; the production embedder
 //!   (`OnnxEmbedder`, feature `onnx`) and a deterministic
 //!   [`HashEmbedder`] fallback both run in-process.
@@ -119,7 +120,7 @@ pub use source::FsSource;
 #[cfg(feature = "crawl")]
 pub use source::{CrawlConfig, CrawlScope, CrawlSource};
 #[cfg(feature = "github")]
-pub use source::{GitHubSource, GithubAuth, GithubSpec};
+pub use source::{GitHubSource, GithubAuth, GithubListing, GithubSpec};
 
 /// Everything you need for the dead-simple API, in one glob import.
 pub mod prelude {

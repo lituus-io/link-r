@@ -48,7 +48,47 @@ async fn unchanged_images_are_not_republished_and_old_generations_are_removed() 
     let p = remote.publish(&index).await.unwrap();
     assert_eq!(p.generation, 2);
     let keys = mem.keys();
-    assert_eq!(keys.len(), 2, "HEAD + the current image only: {keys:?}");
+    assert_eq!(
+        keys.len(),
+        3,
+        "HEAD, the current image and the one before: {keys:?}"
+    );
+}
+
+/// A replica reads `HEAD`, then the image it names. The image used to be
+/// deleted the moment the next publish moved `HEAD`, failing a replica caught
+/// between those two reads; one generation of grace is kept now.
+#[tokio::test(flavor = "current_thread")]
+async fn the_previous_image_outlives_the_publish_that_replaces_it() {
+    let mem = Mem::default();
+    let remote = Remote::new(&mem, "kb").unwrap();
+    let mut index = corpus_index().await;
+    let image = |generation: u64| format!("kb/index/{generation:016x}.lnkr");
+    let has = |key: String| mem.keys().contains(&key);
+
+    remote.publish(&index).await.unwrap();
+    index.unpin("https://docs.example.com/guides/").unwrap();
+    assert_eq!(remote.publish(&index).await.unwrap().generation, 2);
+    assert!(
+        has(image(1)),
+        "a replica that read HEAD=1 can still fetch it"
+    );
+    assert!(has(image(2)));
+
+    index.pin("https://docs.example.com/guides/").unwrap();
+    assert_eq!(remote.publish(&index).await.unwrap().generation, 3);
+    assert!(!has(image(1)), "two generations back is removed");
+    assert!(has(image(2)) && has(image(3)));
+    assert_eq!(mem.keys().len(), 3);
+
+    // The published head is what a fresh replica loads.
+    let loaded = Remote::new(&mem, "kb")
+        .unwrap()
+        .load()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.to_bytes().unwrap(), index.to_bytes().unwrap());
 }
 
 #[tokio::test(flavor = "current_thread")]

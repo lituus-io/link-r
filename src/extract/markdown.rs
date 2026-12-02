@@ -14,6 +14,9 @@ use compact_str::CompactString;
 
 /// Maximum ATX headings collected from a Markdown body.
 const MAX_HEADINGS: usize = 8;
+/// Longest title taken from the first line of a plain-text document, in
+/// characters (not bytes: the line may be any script).
+const PLAIN_TITLE_CHARS: usize = 120;
 
 /// Extract from a Markdown document (front-matter + ATX-heading aware).
 pub fn extract_markdown(resource: &Resource, bytes: &[u8]) -> Result<Descriptor> {
@@ -101,7 +104,7 @@ pub fn extract_plain(resource: &Resource, bytes: &[u8]) -> Result<Descriptor> {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| CompactString::from(&l[..l.len().min(120)]));
+        .map(|l| CompactString::from(crate::extract::char_prefix(l, PLAIN_TITLE_CHARS)));
     Ok(distill(resource, title, &[], &text, Vec::new(), None))
 }
 
@@ -237,6 +240,29 @@ mod tests {
         let txt = "\n\nFirst real line\nsecond line";
         let d = extract_plain(&resource("https://x.dev/a.txt"), txt.as_bytes()).unwrap();
         assert_eq!(d.title.as_deref(), Some("First real line"));
+    }
+
+    /// The first line used to be cut at byte 120, which panics when that byte
+    /// falls inside a multibyte character. The cut is by characters now.
+    #[test]
+    fn plain_title_cuts_on_a_character_boundary() {
+        // 119 ASCII bytes, then a two-byte char straddling byte 120.
+        let mut line = "a".repeat(119);
+        line.push('\u{e9}');
+        line.push_str(" tail");
+        let d = extract_plain(&resource("https://x.dev/a.txt"), line.as_bytes()).unwrap();
+        let title = d.title.unwrap();
+        assert_eq!(title.chars().count(), 120);
+        assert!(title.ends_with('\u{e9}'));
+
+        // A line of nothing but three-byte characters, longer than the cap.
+        let cjk = "\u{6f22}".repeat(200);
+        let d = extract_plain(&resource("https://x.dev/b.txt"), cjk.as_bytes()).unwrap();
+        assert_eq!(d.title.unwrap().chars().count(), 120);
+
+        // Short lines and an empty document are untouched.
+        let d = extract_plain(&resource("https://x.dev/c.txt"), b"").unwrap();
+        assert!(d.title.is_none());
     }
 
     #[test]

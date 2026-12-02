@@ -629,6 +629,9 @@ impl<E: Embedder> LinkIndex<E> {
             let bytes = page.payload.into_bytes().await?;
             let content_hash = xxh3_64(&bytes);
             if builder.is_unchanged(&resource.url, content_hash) {
+                // Unchanged, but verified: the fetch succeeded, so freshness
+                // (and the validator, if the server sent one) moves forward.
+                builder.touch_validated(&resource.url, now_ms(), resource.etag.as_deref());
                 report.unchanged += 1;
                 report
                     .pages
@@ -682,11 +685,42 @@ impl<E: Embedder> LinkIndex<E> {
     /// # Errors
     /// Propagates extract/embed failures; per-link fetch failures are counted, not
     /// propagated.
-    #[allow(clippy::too_many_lines)] // one linear pass over planned work
     pub async fn refresh_with<F: Fetcher>(
         &mut self,
         fetcher: &F,
         opts: RefreshOptions,
+    ) -> Result<RefreshReport> {
+        self.refresh_inner(fetcher, opts, RefreshPolicy::default())
+            .await
+    }
+
+    /// Record that these already-indexed URLs were just re-checked and found
+    /// unchanged (a crawl's `304` answers, a tree listing's matching SHAs):
+    /// their fetch timestamps advance to now. URLs that are not indexed are
+    /// ignored. Returns how many documents were touched.
+    ///
+    /// # Errors
+    /// Returns [`Error::Format`] if a mapped index cannot be materialized.
+    pub fn mark_revalidated<'u>(
+        &mut self,
+        urls: impl IntoIterator<Item = &'u url::Url>,
+    ) -> Result<usize> {
+        let mut urls = urls.into_iter().peekable();
+        if urls.peek().is_none() {
+            return Ok(0); // nothing to record: leave a mapped index mapped
+        }
+        let now = now_ms();
+        let builder = self.materialize_builder()?;
+        Ok(urls.filter(|u| builder.touch(u, now)).count())
+    }
+
+    /// [`LinkIndex::refresh_with`] under an explicit retention policy.
+    #[allow(clippy::too_many_lines)] // one linear pass over planned work
+    async fn refresh_inner<F: Fetcher>(
+        &mut self,
+        fetcher: &F,
+        opts: RefreshOptions,
+        policy: RefreshPolicy,
     ) -> Result<RefreshReport> {
         self.materialize_builder()?;
         let now = now_ms();
@@ -695,10 +729,14 @@ impl<E: Embedder> LinkIndex<E> {
 
         // Plan the work up front (immutable read of the builder), then mutate.
         let mut evict: Vec<url::Url> = Vec::new();
-        let mut stale: Vec<(url::Url, Option<CompactString>)> = Vec::new();
+        // Each stale entry: the URL to request (the form the page was last
+        // fetched under -- the canonical URL drops a trailing slash and sorts
+        // the query, which is not always the same resource), its validator,
+        // and whether a "gone" answer should be retried with a trailing slash.
+        let mut stale: Vec<(url::Url, Option<CompactString>, bool)> = Vec::new();
         {
             let builder = self.builder.as_ref().expect("materialized");
-            for d in builder.documents() {
+            for (i, d) in builder.documents().iter().enumerate() {
                 if let Some(filter) = &opts.urls {
                     if !filter.contains(&d.url_key) {
                         continue;
@@ -708,7 +746,7 @@ impl<E: Embedder> LinkIndex<E> {
                 if !d.pinned {
                     if let Some(max_age) = opts.max_age {
                         if u128::from(age) > max_age.as_millis() {
-                            if let Ok(url) = url::Url::parse(&d.url) {
+                            if let Some(url) = builder.fetch_target(i) {
                                 evict.push(url);
                             }
                             continue; // evicted without a fetch
@@ -716,8 +754,14 @@ impl<E: Embedder> LinkIndex<E> {
                     }
                 }
                 if u128::from(age) >= opts.ttl.as_millis() {
-                    if let Ok(url) = url::Url::parse(&d.url) {
-                        stale.push((url, d.etag.clone()));
+                    if let Some(url) = builder.fetch_target(i) {
+                        // No recorded request form (an index from before one
+                        // was kept, or a page fetched under its canonical
+                        // URL): a directory-shaped path may really live at
+                        // `path/`, so that is tried before the page is
+                        // declared gone.
+                        let retry_slash = !builder.has_fetch_url(i) && slash_candidate(&url);
+                        stale.push((url, d.etag.clone(), retry_slash));
                     }
                 }
             }
@@ -747,9 +791,9 @@ impl<E: Embedder> LinkIndex<E> {
         let mut in_flight = FuturesUnordered::new();
         loop {
             while in_flight.len() < concurrency && idx < stale.len() {
-                let (url, etag) = stale[idx].clone();
+                let (url, etag, retry_slash) = stale[idx].clone();
                 idx += 1;
-                in_flight.push(conditional_fetch(fetcher, url, etag));
+                in_flight.push(conditional_fetch(fetcher, url, etag, retry_slash));
             }
             let Some((url, outcome)) = in_flight.next().await else {
                 break;
@@ -782,10 +826,14 @@ impl<E: Embedder> LinkIndex<E> {
                     // not once per document.
                     pending_changed.push((resource, descriptor, content_hash));
                 }
-                Err(RefreshError::Gone) => {
-                    // Dead link: evict unless pinned or eviction disabled.
+                Err(kind @ (RefreshError::Gone | RefreshError::Forbidden)) => {
+                    // Dead link: evict unless pinned or eviction disabled. A
+                    // refused one (401/403) is kept unless the caller opted in:
+                    // a lapsed token or a 403-shaped rate limit says nothing
+                    // about whether the page still exists.
+                    let evictable = matches!(kind, RefreshError::Gone) || policy.evict_forbidden;
                     let pinned = pinned_keys.contains(&crate::url_key::UrlKey::from_url(&url));
-                    if opts.evict_unreachable && !pinned && builder.remove(&url) {
+                    if evictable && opts.evict_unreachable && !pinned && builder.remove(&url) {
                         report.removed += 1;
                         report
                             .pages
@@ -819,12 +867,13 @@ impl<E: Embedder> LinkIndex<E> {
                 doc.fetched_at_ms = now;
                 doc.etag = resource.etag;
                 let url = doc.url.clone();
+                let etag = doc.etag.clone();
                 // A byte-identical body from a server that sends no ETag comes
                 // back as `Unchanged` without the record being rewritten, so the
                 // freshness stamp must be advanced here or the page is re-fetched
                 // in full on every subsequent refresh.
                 if builder.upsert(doc)? == UpsertOutcome::Unchanged {
-                    builder.touch(&url, now);
+                    builder.touch_validated(&url, now, etag.as_deref());
                     report.unchanged += 1;
                     report
                         .pages
@@ -960,10 +1009,20 @@ enum RefreshFetch {
     },
 }
 
+/// Retention choices that are not part of [`RefreshOptions`] (whose fields are
+/// public, so it cannot grow one within a minor release).
+#[derive(Clone, Copy, Debug, Default)]
+struct RefreshPolicy {
+    /// Treat `401`/`403` like `404`: evict. Off by default.
+    evict_forbidden: bool,
+}
+
 /// A refresh fetch failure, classified for the retention policy.
 enum RefreshError {
-    /// The link is gone (404/410) or access was denied — a candidate for eviction.
+    /// The link is gone (404/410) — evicted.
     Gone,
+    /// Access was refused (401/403) — kept, unless the caller opted to evict.
+    Forbidden,
     /// A transient failure (timeout/5xx/etc.) — keep and retry next time.
     Transient,
 }
@@ -974,26 +1033,62 @@ async fn conditional_fetch<F: Fetcher>(
     fetcher: &F,
     url: url::Url,
     etag: Option<CompactString>,
+    retry_slash: bool,
+) -> (url::Url, std::result::Result<RefreshFetch, RefreshError>) {
+    let (url, outcome) = conditional_fetch_once(fetcher, url, etag).await;
+    if retry_slash && matches!(outcome, Err(RefreshError::Gone)) {
+        let mut with_slash = url.clone();
+        with_slash.set_path(&format!("{}/", url.path()));
+        // Unconditional: the stored validator belongs to whatever answered
+        // before, and only a real body may rescue the page.
+        let (alt, retried) = conditional_fetch_once(fetcher, with_slash, None).await;
+        if retried.is_ok() {
+            return (alt, retried);
+        }
+    }
+    (url, outcome)
+}
+
+/// Whether `url` could be a directory whose trailing slash canonicalization
+/// removed: a non-root path that does not end in `/` and whose last segment
+/// has no extension.
+fn slash_candidate(url: &url::Url) -> bool {
+    let path = url.path();
+    path.len() > 1 && !path.ends_with('/') && !path.rsplit('/').next().unwrap_or("").contains('.')
+}
+
+async fn conditional_fetch_once<F: Fetcher>(
+    fetcher: &F,
+    url: url::Url,
+    etag: Option<CompactString>,
 ) -> (url::Url, std::result::Result<RefreshFetch, RefreshError>) {
     let resource = Resource::new(url);
+    // A git blob SHA (a GitHub-sourced page) is not an entity tag: the fetch
+    // is unconditional and the body's hash decides whether anything changed.
+    let git = etag.as_deref().is_some_and(crate::fetch::is_git_validator);
     let opts = FetchOptions {
-        if_none_match: etag.as_deref(),
+        if_none_match: etag.as_deref().filter(|_| !git),
         max_bytes: Some(REFRESH_MAX_BYTES),
         user_agent: None,
     };
     let outcome = match fetcher.fetch(&resource, opts).await {
         Ok(got) => {
             let kind = got.meta.kind;
-            let etag = got.meta.etag;
+            // The raw host's entity tag must not replace a blob SHA: the next
+            // tree sync would then see no match and fetch every file again.
+            // With none offered, an unchanged body keeps the stored SHA and a
+            // changed one clears it (the next sync supplies the new SHA).
+            let etag = got.meta.etag.filter(|_| !git);
             match got.payload.into_bytes().await {
                 Ok(bytes) => Ok(RefreshFetch::Changed { kind, etag, bytes }),
                 Err(_) => Err(RefreshError::Transient),
             }
         }
         Err(Error::NotModified { .. }) => Ok(RefreshFetch::NotModified),
-        Err(
-            Error::NotFound { .. } | Error::PermissionDenied { .. } | Error::Unauthenticated { .. },
-        ) => Err(RefreshError::Gone),
+        Err(Error::NotFound { .. } | Error::Http { status: 410, .. }) => Err(RefreshError::Gone),
+        Err(Error::PermissionDenied { .. } | Error::Unauthenticated { .. }) => {
+            Err(RefreshError::Forbidden)
+        }
         Err(_) => Err(RefreshError::Transient),
     };
     (resource.url, outcome)
@@ -1257,21 +1352,31 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
         let (validators, known_edges) = {
             let builder = self.index.builder.as_ref().expect("materialized");
             let docs = builder.documents();
-            let by_key: std::collections::HashMap<crate::url_key::UrlKey, &str> =
-                docs.iter().map(|d| (d.url_key, d.url.as_str())).collect();
+            let by_key: std::collections::HashMap<crate::url_key::UrlKey, usize> = docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (d.url_key, i))
+                .collect();
             // Caller-supplied seeds first: CrawlSource collects these into
             // maps, so the index-derived entries appended below overwrite on
             // conflict — within a session the index is the fresher source.
             let mut validators = self.extra_validators;
             let mut known_edges = self.extra_known_edges;
             for (d, edges) in docs.iter().zip(builder.edge_lists()) {
-                if let Some(etag) = &d.etag {
+                // A git blob SHA is not an entity tag; it is never sent.
+                if let Some(etag) = d
+                    .etag
+                    .as_ref()
+                    .filter(|e| !crate::fetch::is_git_validator(e))
+                {
                     validators.push((d.url_key, etag.clone()));
                 }
                 let children: Vec<url::Url> = edges
                     .iter()
                     .filter_map(|k| by_key.get(k))
-                    .filter_map(|u| url::Url::parse(u).ok())
+                    // Under the form each child was fetched as, so a 304 on
+                    // the parent re-requests `/docs/`, not `/docs`.
+                    .filter_map(|&i| builder.fetch_target(i))
                     .collect();
                 if !children.is_empty() {
                     known_edges.push((d.url_key, children));
@@ -1279,7 +1384,7 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
             }
             (validators, known_edges)
         };
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, self.auth);
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, self.auth);
         #[allow(unused_mut)]
         let mut source = CrawlSource::new(fetcher)
             .validators(validators)
@@ -1312,7 +1417,9 @@ impl<'a, E: Embedder> UpdateBuilder<'a, E> {
         // never reach ingest_from — fold them into the report here or the
         // caller (and any freshness tracker behind it) never learns the check
         // happened and the page's revalidation interval can never grow.
-        for url in source.take_revalidated() {
+        let revalidated = source.take_revalidated();
+        self.index.mark_revalidated(&revalidated)?;
+        for url in revalidated {
             report.unchanged += 1;
             report
                 .pages
@@ -1487,7 +1594,7 @@ impl<'a, E: Embedder> GithubUpdateBuilder<'a, E> {
             }
             _ => GithubAuth::new(self.token),
         };
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, auth);
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, auth);
         let mut source = GitHubSource::new(fetcher, self.spec)
             .max_bytes(self.max_bytes)
             .concurrency(self.concurrency)
@@ -1510,10 +1617,32 @@ impl<'a, E: Embedder> GithubUpdateBuilder<'a, E> {
             .ingest_from(&source, &root, self.embed_batch, self.pin)
             .await?;
         report.failed = source.failed_count() as usize;
+        // Files deleted upstream: indexed under this spec, absent from the
+        // tree. Only a listing that completed can say so, and it is the
+        // unfiltered one, so narrowing depth or extensions deletes nothing.
+        if let Some(listing) = source.take_listed() {
+            // (Also drops the read snapshot, which predates the removals.)
+            let builder = self.index.materialize_builder()?;
+            let gone: Vec<url::Url> = builder
+                .documents()
+                .iter()
+                .filter(|d| !d.pinned && listing.covers(&d.url) && !listing.contains(d.url_key))
+                .filter_map(|d| url::Url::parse(&d.url).ok())
+                .collect();
+            for url in gone {
+                if builder.remove(&url) {
+                    report
+                        .pages
+                        .push(page_outcome(&url, PageChange::Removed, None));
+                }
+            }
+        }
         // SHA-unchanged files never reach the page stream; fold their
         // revalidation into the report so freshness trackers learn of it —
         // the identical contract to the crawler's 304 handling.
-        for url in source.take_revalidated() {
+        let revalidated = source.take_revalidated();
+        self.index.mark_revalidated(&revalidated)?;
+        for url in revalidated {
             report.unchanged += 1;
             report
                 .pages
@@ -1529,6 +1658,7 @@ pub struct RefreshBuilder<'a, E = DefaultEmbedder> {
     opts: RefreshOptions,
     auth: Box<dyn DynAuthProvider>,
     scoped_host: Option<CompactString>,
+    policy: RefreshPolicy,
 }
 
 impl<E> std::fmt::Debug for RefreshBuilder<'_, E> {
@@ -1546,6 +1676,7 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
             opts: RefreshOptions::default(),
             auth: Box::new(AnonymousAuth),
             scoped_host: None,
+            policy: RefreshPolicy::default(),
         }
     }
 
@@ -1564,10 +1695,22 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
         self
     }
 
-    /// Whether to evict unpinned links that are gone/denied on refresh (default true).
+    /// Whether to evict unpinned links that are gone (`404`/`410`) on refresh
+    /// (default true).
     #[must_use]
     pub fn evict_unreachable(mut self, evict: bool) -> Self {
         self.opts.evict_unreachable = evict;
+        self
+    }
+
+    /// Also evict links whose refresh is refused (`401`/`403`). Off by
+    /// default: a refusal usually means the credential lapsed or the host is
+    /// rate limiting, not that the page is gone, and evicting on it lets one
+    /// expired token empty a private knowledge base. Has no effect when
+    /// [`evict_unreachable`](Self::evict_unreachable) is off.
+    #[must_use]
+    pub fn evict_forbidden(mut self, evict: bool) -> Self {
+        self.policy.evict_forbidden = evict;
         self
     }
 
@@ -1619,8 +1762,10 @@ impl<'a, E: Embedder> RefreshBuilder<'a, E> {
     /// # Errors
     /// Propagates extract/embed failures; per-link fetch failures are counted.
     pub async fn run(self) -> Result<RefreshReport> {
-        let fetcher = HttpFetcher::with_client(self.index.http_client()?, self.auth);
-        self.index.refresh_with(&fetcher, self.opts).await
+        let fetcher = HttpFetcher::with_default_client(self.index.http_client()?, self.auth);
+        self.index
+            .refresh_inner(&fetcher, self.opts, self.policy)
+            .await
     }
 }
 

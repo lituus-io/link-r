@@ -20,7 +20,7 @@ bytes = "1.7"
 package = "uu-link-r"
 path = ".."
 default-features = false
-features = ["html"]
+features = ["html", "markdown"]
 
 # Detach from the parent crate's workspace.
 [workspace]
@@ -52,6 +52,20 @@ bench = false
 [[bin]]
 name = "fuzz_index_from_bytes"
 path = "fuzz_targets/fuzz_index_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_index_mutate"
+path = "fuzz_targets/fuzz_index_mutate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_extract"
+path = "fuzz_targets/fuzz_extract.rs"
 test = false
 doc = false
 bench = false

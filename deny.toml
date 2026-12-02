@@ -42,7 +42,7 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     # Added after the first CI run rejected real dependencies. All three are
-    # permissive and compatible with shipping a proprietary binary:
+    # permissive and compatible with this crate's AGPL-or-commercial licensing:
     #   NCSA                 University of Illinois/NCSA -- BSD+MIT hybrid,
     #                        reached via "(MIT OR Apache-2.0) AND NCSA".
     #   CDLA-Permissive-2.0  Community Data License Agreement, permissive
@@ -54,8 +54,9 @@ allow = [
     "BSL-1.0",
 ]
 
-# This crate is proprietary and publish = false; cargo-deny must not flag the
-# workspace's own members for lacking an SPDX-allowed license.
+# The crate's own licence (AGPL-3.0-or-later, or commercial) is not in the
+# allow list above, which governs dependencies; cargo-deny must not flag the
+# workspace's own members for it.
 [licenses.private]
 ignore = true
 

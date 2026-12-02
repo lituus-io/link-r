@@ -78,14 +78,19 @@ class LinkIndex:
         concurrency: int = 8,
         token: Optional[str] = None,
         token_host: Optional[str] = None,
+        evict_forbidden: bool = False,
     ) -> RefreshReport:
         """Re-validate indexed links older than ``ttl_secs``.
 
         Unchanged pages (HTTP 304) are re-timestamped, changed pages re-indexed,
-        and dead/unreachable pages evicted (unless ``evict_unreachable`` is False or
-        the link is pinned). ``max_age_secs`` hard-evicts unpinned links older than
-        it without fetching. ``token`` (scoped to ``token_host`` when given)
-        authenticates private-source refreshes.
+        and pages that are gone (HTTP 404/410) evicted, unless
+        ``evict_unreachable`` is False or the link is pinned. A refused page
+        (HTTP 401/403) is kept and counted in ``failed``: it usually means the
+        token lapsed, not that the page is gone. Pass ``evict_forbidden=True``
+        to evict those too. ``max_age_secs`` hard-evicts unpinned links older
+        than it without fetching. ``token`` authenticates private-source
+        refreshes; give ``token_host`` to scope it to that host, otherwise it
+        is sent to every host in the index.
         """
     def pin(self, url_prefix: str) -> int:
         """Pin links whose URL starts with ``url_prefix`` (retained forever)."""

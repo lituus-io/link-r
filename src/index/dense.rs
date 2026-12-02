@@ -6,8 +6,8 @@
 //! Vectors live in one contiguous flat `[f32]` (struct-of-arrays, row-major
 //! `doc_count × dim`) so the inner loops are cache-friendly and autovectorize.
 //! At our target scale (100s–10k docs) an exact scan is microseconds and beats an
-//! ANN index on both recall and simplicity; the `ann` feature only matters past
-//! ~100k vectors.
+//! ANN index on both recall and simplicity; past ~100k vectors the `quant`
+//! feature's quantized two-tier rerank is the next step.
 
 use crate::metric::Metric;
 use crate::resource::DocId;

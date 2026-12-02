@@ -8,7 +8,6 @@
 //! `weight / (k + rank)` (1-based rank), and contributions sum across lists.
 
 use crate::resource::DocId;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// The conventional RRF constant; damps the influence of top ranks.
@@ -51,20 +50,14 @@ pub fn rrf_term(weight: f32, k: f32, rank: usize) -> f32 {
 #[must_use]
 pub fn reciprocal_rank_fusion(lists: &[RankList<'_>], k: u32, limit: usize) -> Vec<(DocId, f32)> {
     let kf = k as f32;
-    let mut scores: HashMap<DocId, f32> = HashMap::new();
+    let candidates: usize = lists.iter().map(|l| l.ids.len()).sum();
+    let mut scores: HashMap<DocId, f32> = HashMap::with_capacity(candidates);
     for list in lists {
         for (rank, &id) in list.ids.iter().enumerate() {
             *scores.entry(id).or_insert(0.0) += rrf_term(list.weight, kf, rank);
         }
     }
-    let mut fused: Vec<(DocId, f32)> = scores.into_iter().collect();
-    fused.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
-    fused.truncate(limit);
-    fused
+    crate::index::sparse::top_ranked(scores.into_iter().collect(), limit)
 }
 
 #[cfg(test)]

@@ -127,16 +127,19 @@ impl<'a> Hits<'a> {
     /// Iterate hits in descending relevance.
     pub fn iter(&self) -> impl Iterator<Item = Hit<'a>> + '_ {
         let docs = self.docs;
-        self.ranked.iter().map(move |&(id, score)| {
-            let doc = &docs[id as usize];
-            Hit {
+        // `get`, not indexing: the loader refuses an image whose rankers could
+        // name a document past the table, and this keeps a missed case a
+        // dropped hit rather than a panic.
+        self.ranked.iter().filter_map(move |&(id, score)| {
+            let doc = docs.get(id as usize)?;
+            Some(Hit {
                 url: &doc.url,
                 score,
                 title: doc.title.as_deref(),
                 snippet: &doc.snippet,
                 kind: doc.kind,
                 doc,
-            }
+            })
         })
     }
 }
