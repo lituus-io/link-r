@@ -643,21 +643,15 @@ mod tests {
     /// byte-identical to what a version without the section would write.
     #[test]
     fn no_differing_form_means_no_section() {
-        use crate::index::format::{IndexFile, SectionKind};
+        use crate::index::format::{extension::FETCH_URLS, IndexFile};
         let mut b = IndexBuilder::new(2, Metric::Cosine, 1);
         b.upsert(doc("https://x.dev/a", 1, &["a"], vec![1.0, 0.0]))
             .unwrap();
         let plain = b.serialize();
-        assert!(IndexFile::parse(&plain)
-            .unwrap()
-            .section_range(SectionKind::FetchUrls)
-            .is_none());
+        assert!(!IndexFile::parse(&plain).unwrap().has_extension(FETCH_URLS));
         b.upsert(doc("https://x.dev/b/", 1, &["b"], vec![0.0, 1.0]))
             .unwrap();
         let with = b.serialize();
-        assert!(IndexFile::parse(&with)
-            .unwrap()
-            .section_range(SectionKind::FetchUrls)
-            .is_some());
+        assert!(IndexFile::parse(&with).unwrap().has_extension(FETCH_URLS));
     }
 }

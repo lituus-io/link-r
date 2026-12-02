@@ -60,9 +60,10 @@ re-serializes byte for byte.
   mismatch`), and reading hits no longer indexes unchecked.
 - Refresh requested a page's canonical URL, which drops a trailing slash and
   sorts the query: a page living at `/docs/` was asked for at `/docs`. The
-  URL a page was fetched under is now kept (new optional section `FetchUrls`,
-  kind 8, written only when some document's request form differs, ignored by
-  older readers; userinfo and fragment are never stored) and used by refresh
+  URL a page was fetched under is now kept (new optional section, kind 8,
+  `format::extension::FETCH_URLS`, written only when some document's request
+  form differs, ignored by older readers; userinfo and fragment are never
+  stored) and used by refresh
   and by the conditional re-crawl. `Index::fetch_url(key)` exposes it. For
   an index written before this, a directory-shaped URL that answers gone is
   retried once with its slash before it is evicted.
@@ -77,7 +78,8 @@ re-serializes byte for byte.
 ### Added
 
 - `RefreshBuilder::evict_forbidden`, `LinkIndex::mark_revalidated`,
-  `Index::fetch_url`, `GitHubSource::take_listed` and `GithubListing`,
+  `Index::fetch_url`, `IndexWriter::add_extension`, `IndexFile::extension`
+  and `has_extension`, `GitHubSource::take_listed` and `GithubListing`,
   `StaticTokenAuth::header_scoped`, `OAuthRefreshAuth::scoped_to`.
 - Fuzz targets `fuzz_index_mutate` (a valid image with section payloads and
   header fields rewritten and the checksums sealed again: the input that

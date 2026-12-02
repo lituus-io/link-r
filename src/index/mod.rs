@@ -330,7 +330,7 @@ impl Index {
 
         // As-fetched URLs are optional; absent ⇒ every document is requested
         // under its canonical URL.
-        let fetch_urls = match parsed.section(SectionKind::FetchUrls)? {
+        let fetch_urls = match parsed.extension(format::extension::FETCH_URLS)? {
             Some(bytes) => fetch_url::decode(&bytes, doc_count)?,
             None => vec![None; doc_count],
         };
@@ -563,8 +563,8 @@ pub(crate) fn serialize_sections(
     // section existed.
     let fetch_bytes = fetch_url::encode(fetch_urls);
     if !fetch_bytes.is_empty() {
-        w.add_section(
-            SectionKind::FetchUrls,
+        w.add_extension(
+            format::extension::FETCH_URLS,
             format::sflags::ZSTD,
             format::zstd_section(&fetch_bytes, 3),
         );

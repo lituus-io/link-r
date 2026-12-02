@@ -24,12 +24,13 @@ use link_r::metric::Metric;
 use link_r::resource::ResourceKind;
 use link_r::{Document, IndexBuilder, Url, UrlKey, UrlKeyExt as _};
 
-const SECTIONS: [SectionKind; 5] = [
-    SectionKind::DocMeta,
-    SectionKind::Dense,
-    SectionKind::Bm25,
-    SectionKind::Edges,
-    SectionKind::FetchUrls,
+/// On-disk kinds of every section an image can carry.
+const SECTIONS: [u16; 5] = [
+    SectionKind::DocMeta as u16,
+    SectionKind::Dense as u16,
+    SectionKind::Bm25 as u16,
+    SectionKind::Edges as u16,
+    format::extension::FETCH_URLS,
 ];
 
 /// A cursor over the input that yields zeros once it runs out.
@@ -92,7 +93,7 @@ fuzz_target!(|data: &[u8]| {
     let mut header = file.header;
     let mut payloads: Vec<Option<Vec<u8>>> = SECTIONS
         .iter()
-        .map(|&kind| file.section(kind).ok().flatten().map(|b| b.into_owned()))
+        .map(|&kind| file.extension(kind).ok().flatten().map(|b| b.into_owned()))
         .collect();
 
     // Each four input bytes are one edit: which part, where, and the new value.
@@ -131,10 +132,10 @@ fuzz_target!(|data: &[u8]| {
     let mut writer = IndexWriter::new(header);
     for (&kind, payload) in SECTIONS.iter().zip(payloads) {
         let Some(payload) = payload else { continue };
-        if kind == SectionKind::Dense {
-            writer.add_section(kind, 0, payload);
+        if kind == SectionKind::Dense as u16 {
+            writer.add_extension(kind, 0, payload);
         } else {
-            writer.add_section(kind, format::sflags::ZSTD, format::zstd_section(&payload, 1));
+            writer.add_extension(kind, format::sflags::ZSTD, format::zstd_section(&payload, 1));
         }
     }
     let image = writer.finish();

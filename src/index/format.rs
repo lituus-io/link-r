@@ -59,10 +59,16 @@ pub enum SectionKind {
     /// Per-document outbound link graph (fixed-width u32 count + u64
     /// canonical-URL keys per document — see `index::graph::encode`).
     Edges = 7,
+}
+
+/// On-disk kinds of the optional sections added after [`SectionKind`] was
+/// published. That enum is exhaustive, so a new section is a number here
+/// rather than a variant there; a reader that predates one ignores it, exactly
+/// as it ignores any kind it does not know.
+pub mod extension {
     /// The as-fetched URL of each document whose request form differs from its
-    /// canonical URL (see `index::fetch_url`). Optional: absent when none
-    /// differs, and ignored by readers that predate it.
-    FetchUrls = 8,
+    /// canonical URL (see `index::fetch_url`). Absent when none differs.
+    pub const FETCH_URLS: u16 = 8;
 }
 
 /// Section flag bits.
@@ -160,6 +166,12 @@ impl IndexWriter {
         self.inner.section_flagged(kind as u16, flags, bytes);
     }
 
+    /// Add an [`extension`] section by its on-disk kind. As with
+    /// [`add_section`](Self::add_section), an empty one is omitted.
+    pub fn add_extension(&mut self, kind: u16, flags: u16, bytes: Vec<u8>) {
+        self.inner.section_flagged(kind, flags, bytes);
+    }
+
     /// Serialize the complete file.
     #[must_use]
     pub fn finish(self) -> Vec<u8> {
@@ -191,7 +203,22 @@ impl<'a> IndexFile<'a> {
     /// to retain a zero-copy range (the dense blob) without holding the borrow.
     #[must_use]
     pub fn section_range(&self, kind: SectionKind) -> Option<(usize, usize)> {
-        let k = kind as u16;
+        self.range_of(kind as u16)
+    }
+
+    /// Whether the file carries the [`extension`] section of this kind.
+    #[must_use]
+    pub fn has_extension(&self, kind: u16) -> bool {
+        self.dir.has(kind)
+    }
+
+    /// An [`extension`] section's bytes by its on-disk kind, decompressed if
+    /// it carries [`sflags::ZSTD`]; `None` when the file has no such section.
+    pub fn extension(&self, kind: u16) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        self.bytes_of(kind)
+    }
+
+    fn range_of(&self, k: u16) -> Option<(usize, usize)> {
         self.dir.has(k).then(|| {
             let r = self.dir.span(k);
             (r.start, r.len())
@@ -201,7 +228,10 @@ impl<'a> IndexFile<'a> {
     /// A section's bytes, decompressing if it carries [`sflags::ZSTD`].
     /// Non-compressed sections borrow (zero-copy).
     pub fn section(&self, kind: SectionKind) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
-        let k = kind as u16;
+        self.bytes_of(kind as u16)
+    }
+
+    fn bytes_of(&self, k: u16) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
         if !self.dir.has(k) {
             return Ok(None);
         }

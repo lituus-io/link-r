@@ -2,7 +2,7 @@
 // Copyright: lituus-io, all rights reserved
 //
 //! Format stability for indexes written by link-r 0.4.6, the first version to
-//! write the optional `FetchUrls` section (the as-fetched URL of a document
+//! write the optional fetch-URL section (the as-fetched URL of a document
 //! whose request form differs from its canonical URL).
 //!
 //! `tests/fixtures/v0.4.6/facade.lnkr` holds the golden corpus with two pages
@@ -18,7 +18,7 @@
 mod golden;
 
 use bytes::Bytes;
-use link_r::index::format::{IndexFile, SectionKind};
+use link_r::index::format::{extension::FETCH_URLS, IndexFile};
 use link_r::source::Source;
 use link_r::{DocPayload, Index, LinkIndex, Page, Resource, SourceRef, Url, UrlKey, UrlKeyExt};
 use std::path::{Path, PathBuf};
@@ -87,10 +87,7 @@ fn expected() -> String {
 }
 
 fn assert_fetch_urls(image: &[u8]) {
-    assert!(IndexFile::parse(image)
-        .unwrap()
-        .section_range(SectionKind::FetchUrls)
-        .is_some());
+    assert!(IndexFile::parse(image).unwrap().has_extension(FETCH_URLS));
     let index = Index::from_bytes(Bytes::copy_from_slice(image)).unwrap();
     for (canonical, fetched) in FETCHED_AS {
         let key = UrlKey::from_url(&Url::parse(canonical).unwrap());
